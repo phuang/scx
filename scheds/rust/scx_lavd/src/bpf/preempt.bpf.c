@@ -17,6 +17,7 @@ struct preemption_info {
 	u64		est_stopping_clk;
 	u64		lat_cri;
 	struct cpu_ctx	*cpuc;
+	bool		is_interactive;
 };
 
 __hidden
@@ -35,8 +36,14 @@ static bool can_x_kick_y(struct preemption_info *prm_x,
 			 struct preemption_info *prm_y)
 {
 	/*
-	 * A caller should ensure that Y is not a lock holder.
+	 * Interactive QoS threads (UIThread/RenderThread/ADPF) always preempt
+	 * non-interactive tasks regardless of slice length, and non-interactive
+	 * tasks never preempt an actively running interactive QoS thread.
 	 */
+	if (prm_x->is_interactive && !prm_y->is_interactive)
+		return true;
+	if (!prm_x->is_interactive && prm_y->is_interactive)
+		return false;
 
 	/*
 	 * Check one's latency criticality and deadline.
@@ -69,6 +76,7 @@ static bool can_x_kick_cpu2(struct preemption_info *prm_x,
 	prm_cpu2->est_stopping_clk = cpuc2->est_stopping_clk;
 	prm_cpu2->lat_cri = cpuc2->lat_cri;
 	prm_cpu2->cpuc = cpuc2;
+	prm_cpu2->is_interactive = cpuc2->is_interactive != 0;
 
 	/*
 	 * If that CPU runs a lower priority task, that's a victim
@@ -77,25 +85,32 @@ static bool can_x_kick_cpu2(struct preemption_info *prm_x,
 	return can_x_kick_y(prm_x, prm_cpu2);
 }
 
-static void init_prm_by_task(struct preemption_info *prm_task,
+static void init_prm_by_task(const struct task_struct *p,
+			     struct preemption_info *prm_task,
 			     task_ctx *taskc, u64 now)
 {
 	prm_task->est_stopping_clk = get_est_stopping_clk(taskc, now);
 	prm_task->lat_cri = taskc->lat_cri;
+	prm_task->is_interactive = is_interactive_qos_task(p);
+	if (prm_task->is_interactive &&
+	    prm_task->lat_cri < sys_stat.thr_lat_cri)
+		prm_task->lat_cri = sys_stat.thr_lat_cri;
 	prm_task->cpuc = NULL;
 }
 
-static bool is_worth_kick_other_task(task_ctx *taskc)
+static bool is_worth_kick_other_task(const struct task_struct *p,
+				     task_ctx *taskc)
 {
 	/*
-	 * Preemption is not free. It is expensive involving context switching,
-	 * etc. Hence, we first judiciously check whether it is worth trying to
-	 * victimize another CPU as the current task is urgent enough.
+	 * Preemption is not free. Allow top latency-critical tasks and
+	 * explicit interactive QoS threads (UIThread/RenderThread/ADPF).
 	 */
-	return (taskc->lat_cri >= sys_stat.thr_lat_cri);
+	return (taskc->lat_cri >= sys_stat.thr_lat_cri) ||
+	       is_interactive_qos_task(p);
 }
 
 static struct cpu_ctx *find_victim_cpu(const struct cpumask *cpumask,
+				       const struct task_struct *p,
 				       s32 preferred_cpu,
 				       task_ctx *taskc, u64 now)
 {
@@ -117,7 +132,7 @@ static struct cpu_ctx *find_victim_cpu(const struct cpumask *cpumask,
 	/*
 	 * Get task's preemption information for comparison.
 	 */
-	init_prm_by_task(&prm_task, taskc, now);
+	init_prm_by_task(p, &prm_task, taskc, now);
 
 	/*
 	 * If there is a preferred CPU on which a task wants to run,
@@ -197,64 +212,48 @@ null_out:
 	return NULL;
 }
 
-static void ask_cpu_yield_after(struct cpu_ctx *victim_cpuc, u64 new_slice)
+static void ask_cpu_yield_after(struct cpu_ctx *victim_cpuc, u64 new_slice,
+				bool use_ipi)
 {
+	bool kick_ipi = false;
+
 	bpf_rcu_read_lock();
 	/*
-	 * Note that we avoid using scx_bpf_kick_cpu() on purpose.
-	 * While scx_bpf_kick_cpu() can trigger a task preemption immediately,
-	 * it incurs an expensive IPI operation. Furthermore, an IPI operation
-	 * is more costly in certain processor architectures or in older
-	 * generations of processors, causing performance variations among
-	 * processors. Thus, let's avoid using the IPI, scx_bpf_kick_cpu(), and
-	 * set the victim task's time slice to zero so the victim task yields
-	 * the CPU in the next scheduling point.
+	 * Non-interactive tasks avoid scx_bpf_kick_cpu() IPI overhead by
+	 * shrinking the victim's slice to 1 ns so it yields at the next tick.
+	 * Interactive QoS threads (UIThread/RenderThread/ADPF) cannot afford a
+	 * 4 ms HZ=250 tick delay inside an 8.33 ms 120Hz frame, so once a
+	 * caller wins the atomic est_stopping_clk claim, it fires an immediate
+	 * SCX_KICK_PREEMPT IPI.
 	 */
 	struct task_struct *victim_p = __COMPAT_scx_bpf_cpu_curr(victim_cpuc->cpu_id);
 
 	if (victim_p) {
-		/*
-		 * Finding a victim is racy, but we do not coordinate. Thus,
-		 * two different CPUs can choose the same victim CPU. We do not
-		 * coordinate this on purpose because such a race is rare, but
-		 * controlling it would impose high synchronization overhead.
-		 *
-		 * Instead, we set the victim's est_stopping_clk to zero
-		 * atomically to avoid the same victim CPU can be chosen
-		 * repeatedly. In addition, once updating the
-		 * est_stopping_clk to zero succeeds, that means this CPU
-		 * wins in preempting the victim CPU. Hence, let's set the
-		 * victim task's time slice to one (not zero).
-		 *
-		 * Why not set the time slice to zero? We avoid setting the
-		 * time slice to zero because the sched_ext core in the kernel
-		 * fixes the zero time slice to the default time slice
-		 * (SCX_SLICE_DFL, 20 msec).
-		 */
 		u64 old = victim_cpuc->est_stopping_clk;
 		if (!old) {
 			bpf_rcu_read_unlock();
 			return;
 		}
 
-		/*
-		 * If the new slice is one, this is the last time to be kicked,
-		 * so set est_stopping_clk to zero. Otherwise, do not update
-		 * est_stopping_clk so that the task can be kicked again with
-		 * a shorter time slice later.
-		 */
 		new_slice = max(new_slice, 1);
 		if (new_slice == 1) {
 			bool ret = __sync_bool_compare_and_swap(
 				&victim_cpuc->est_stopping_clk, old, 0);
-			if (ret)
-				scx_bpf_task_set_slice(victim_p, new_slice);
+			if (ret) {
+				if (use_ipi)
+					kick_ipi = true;
+				else
+					scx_bpf_task_set_slice(victim_p, new_slice);
+			}
 		} else {
 			if (victim_p->scx.slice > new_slice)
 				scx_bpf_task_set_slice(victim_p, new_slice);
 		}
 	}
 	bpf_rcu_read_unlock();
+
+	if (kick_ipi)
+		scx_bpf_kick_cpu(victim_cpuc->cpu_id, SCX_KICK_PREEMPT);
 }
 
 __hidden
@@ -285,7 +284,7 @@ int shrink_boosted_slice_remote(struct cpu_ctx *cpuc, u64 now)
 	if (!new_slice_wall)
 		scx_bpf_kick_cpu(cpuc->cpu_id, SCX_KICK_PREEMPT);
 	else
-		ask_cpu_yield_after(cpuc, new_slice_wall);
+		ask_cpu_yield_after(cpuc, new_slice_wall, false);
 
 	cpuc->nr_preempt++;
 
@@ -361,7 +360,7 @@ void try_find_and_kick_victim_cpu(struct task_struct *p,
 	 * And, check if it is worth to try to kick other CPU.
 	 */
 	if (test_task_flag(taskc, LAVD_FLAG_IS_GREEDY) ||
-	    !is_worth_kick_other_task(taskc))
+	    !is_worth_kick_other_task(p, taskc))
 		return;
 
 	/*
@@ -381,7 +380,7 @@ void try_find_and_kick_victim_cpu(struct task_struct *p,
 		 */
 		duration_wall = time_delta(now, cpuc_victim->running_clk);
 		if (duration_wall >= sys_stat.slice_wall) {
-			init_prm_by_task(&prm_t, taskc, now);
+			init_prm_by_task(p, &prm_t, taskc, now);
 			if (can_x_kick_cpu2(&prm_t, &prm_c, cpuc_victim)) {
 				reset_cpu_flag(cpuc_victim, LAVD_FLAG_SLICE_BOOST);
 				goto kick_out;
@@ -424,14 +423,16 @@ void try_find_and_kick_victim_cpu(struct task_struct *p,
 	/*
 	 * Find a victim CPU among CPUs that run lower-priority tasks.
 	 */
-	cpuc_victim = find_victim_cpu(cast_mask(cpumask), preferred_cpu, taskc, now);
+	cpuc_victim = find_victim_cpu(cast_mask(cpumask), p, preferred_cpu,
+				      taskc, now);
 
 	/*
 	 * If a victim CPU is chosen, preempt the victim by kicking it.
 	 */
 	if (cpuc_victim) {
 kick_out:
-		ask_cpu_yield_after(cpuc_victim, new_slice_wall);
+		ask_cpu_yield_after(cpuc_victim, new_slice_wall,
+				    is_interactive_qos_task(p));
 
 		if (cpuc_cur || (cpuc_cur = get_cpu_ctx()))
 			cpuc_cur->nr_preempt++;
@@ -446,5 +447,6 @@ void reset_cpu_preemption_info(struct cpu_ctx *cpuc)
 	 */
 	cpuc->flags = 0;
 	cpuc->lat_cri = 0;
+	cpuc->is_interactive = 0;
 	cpuc->est_stopping_clk = SCX_SLICE_INF;
 }

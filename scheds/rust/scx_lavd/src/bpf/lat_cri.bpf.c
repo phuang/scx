@@ -310,9 +310,19 @@ static u64 calc_greedy_penalty(struct task_struct *p, task_ctx *taskc)
 	return penalty;
 }
 
-static u64 calc_adjusted_runtime(task_ctx *taskc)
+static u64 calc_adjusted_runtime(const struct task_struct *p, task_ctx *taskc)
 {
 	u64 runtime;
+
+	/*
+	 * Do not penalize mid-frame (>= 35 Hz, < 5 ms) interactive UI/Render
+	 * threads when preempted by ksoftirqd or RT audio, so they resume
+	 * ahead of background kworker/binder work to meet 8.33 ms deadlines.
+	 */
+	if (is_interactive_qos_task(p) &&
+	    taskc->run_freq >= LAVD_INTERACTIVE_FPS_THRES &&
+	    taskc->acc_runtime_wall < LAVD_SLICE_MAX_NS_DFL)
+		return LAVD_ACC_RUNTIME_MAX;
 
 	/*
 	 * Prefer a recently woken-up task over one that has been running
@@ -340,7 +350,7 @@ static u64 calc_virtual_deadline_delta(struct task_struct *p,
 	 */
 	calc_lat_cri(p, taskc);
 	greedy_penalty = calc_greedy_penalty(p, taskc);
-	adjusted_runtime = calc_adjusted_runtime(taskc);
+	adjusted_runtime = calc_adjusted_runtime(p, taskc);
 
 	deadline = (adjusted_runtime * greedy_penalty) / taskc->lat_cri;
 	return deadline >> LAVD_SHIFT;

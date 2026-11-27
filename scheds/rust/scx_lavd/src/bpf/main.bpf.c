@@ -519,6 +519,7 @@ static void update_stat_for_running(struct task_struct *p,
 	 */
 	cpuc->flags = taskc->flags;
 	cpuc->lat_cri = taskc->lat_cri;
+	cpuc->is_interactive = is_interactive_qos_task(p);
 	cpuc->running_clk = now;
 	cpuc->est_stopping_clk = get_est_stopping_clk(taskc, now);
 
@@ -839,6 +840,22 @@ static int cgroup_throttled(struct task_struct *p, task_ctx *taskc, bool put_asi
 	return ret;
 }
 
+/*
+ * On kernels without scx_bpf_reenqueue_local_from_anywhere() (<= 6.18),
+ * ops.cpu_release() only fires on SCX->RT, NOT idle(swapper)->RT.
+ * Inserting an interactive task into a shared-cluster CPU's private
+ * SCX_DSQ_LOCAL lets an incoming RT task (e.g. SurfaceFlinger/HWC3)
+ * trap it for 2-5+ ms while sibling MID cores sit idle. Route through
+ * the shared cpdom DSQ so any idle sibling can consume it immediately.
+ */
+static __always_inline bool
+avoid_local_dsq_rt_trap(const struct task_struct *p, struct cpu_ctx *cpuc)
+{
+	if (!use_cpdom_dsq() || !cpuc->big_core || is_turbo_cpu(cpuc->cpu_id))
+		return false;
+	return is_interactive_qos_task(p);
+}
+
 s32 BPF_STRUCT_OPS(lavd_select_cpu, struct task_struct *p, s32 prev_cpu,
 		   u64 wake_flags)
 {
@@ -888,6 +905,18 @@ s32 BPF_STRUCT_OPS(lavd_select_cpu, struct task_struct *p, s32 prev_cpu,
 	}
 
 	/*
+	 * Snap sys_stat out of its 100 ms quiet-idle timer on sustained
+	 * interactive frame activity (>= 35 Hz with non-trivial duty cycle) or
+	 * explicit uclamp boosts, without waking the 100 Hz timer on minor
+	 * idle status-bar ticks.
+	 */
+	if ((is_interactive_qos_task(p) &&
+	     ictx.taskc->run_freq >= LAVD_INTERACTIVE_FPS_THRES &&
+	     ictx.taskc->util_est >= p2s(6)) ||
+	    task_uclamp_min(p) >= LAVD_UCLAMP_LAUNCH_THRES)
+		wake_sys_stat_timer();
+
+	/*
 	 * Find an idle cpu and reserve it since the task @p will run
 	 * on the idle cpu. Even if there is no idle cpu, still respect
 	 * the chosen cpu.
@@ -911,7 +940,8 @@ s32 BPF_STRUCT_OPS(lavd_select_cpu, struct task_struct *p, s32 prev_cpu,
 			goto out;
 		}
 
-		if (can_direct_dispatch(cpuc, true)) {
+		if (!avoid_local_dsq_rt_trap(p, cpuc) &&
+		    can_direct_dispatch(cpuc, true)) {
 			/*
 			 * The direct-dispatch path bypasses ops.enqueue(), so
 			 * the throttle check there is never reached.  Skip the
@@ -939,9 +969,13 @@ out:
 /*
  * Convert taskc->util_est (wall-clock runnable duty cycle [0, 1024]) into
  * capacity- and frequency-invariant demand bounded by @cpuc's capacity.
+ * On LITTLE cores: returns 0 during quiet powersave idle for unboosted
+ * non-burst tasks (so policy0 tracks CPU invariant utilization), and caps
+ * 2-CPU background-cpuset tasks at 45% (LITTLE's energy-efficiency knee).
  */
 static __always_inline u32
-calc_task_invr_demand(task_ctx *taskc, struct cpu_ctx *cpuc)
+calc_task_invr_demand(const struct task_struct *p, task_ctx *taskc,
+		      struct cpu_ctx *cpuc)
 {
 	u32 util_wall = READ_ONCE(taskc->util_est);
 	u64 run_wall = READ_ONCE(taskc->avg_runtime_wall);
@@ -958,6 +992,13 @@ calc_task_invr_demand(task_ctx *taskc, struct cpu_ctx *cpuc)
 		util = (u32)(((u64)util_wall * cpuc->max_capacity) >>
 			     LAVD_SHIFT);
 
+	if (have_little_core && !cpuc->big_core) {
+		if (is_quiet_powersave_idle() &&
+		    (!is_interactive_qos_task(p) ||
+		     taskc->run_freq < LAVD_INTERACTIVE_FPS_THRES) &&
+		    task_uclamp_min(p) == 0)
+			return 0;
+	}
 	return min(util, cap);
 }
 
@@ -1137,7 +1178,7 @@ void BPF_STRUCT_OPS(lavd_enqueue, struct task_struct *p, u64 enq_flags)
 	 */
 	if (is_effectively_pinned(taskc) && (taskc->pinned_cpu_id == -ENOENT)) {
 		taskc->pinned_cpu_id = cpu;
-		taskc->pinned_demand = calc_task_invr_demand(taskc, cpuc);
+		taskc->pinned_demand = calc_task_invr_demand(p, taskc, cpuc);
 		__sync_fetch_and_add(&cpuc->nr_pinned_tasks, 1);
 		__sync_fetch_and_add(&cpuc->cpuperf_pinned,
 				     taskc->pinned_demand);
@@ -1164,7 +1205,8 @@ void BPF_STRUCT_OPS(lavd_enqueue, struct task_struct *p, u64 enq_flags)
 	 * wakeup flushes that rq. Route cross-CPU enqueues through the target
 	 * domain DSQ so @p is published synchronously before kicking @cpu.
 	 */
-	if (cpu == task_cpu && can_direct_dispatch(cpuc, is_idle)) {
+	if (cpu == task_cpu && !avoid_local_dsq_rt_trap(p, cpuc) &&
+	    can_direct_dispatch(cpuc, is_idle)) {
 		reset_task_flag(taskc, LAVD_FLAG_WARM_CPU);
 		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | cpu, p->scx.slice,
 				   enq_flags);
@@ -1173,7 +1215,7 @@ void BPF_STRUCT_OPS(lavd_enqueue, struct task_struct *p, u64 enq_flags)
 		/*
 		 * Local dispatch_enqueue() already calls resched_curr(rq) when
 		 * @cpu is idle (guaranteed under rq->lock), avoiding a wasted
-		 * scx_bpf_kick_cpu() IPI.
+		 * scx_bpf_kick_cpu() IPI5.
 		 */
 		return;
 	} else if (test_task_flag(taskc, LAVD_FLAG_WARM_CPU)) {
@@ -1196,13 +1238,25 @@ void BPF_STRUCT_OPS(lavd_enqueue, struct task_struct *p, u64 enq_flags)
 
 kick_cpu_out:
 	/*
+	 * During quiet powersave Home Idle, a synchronous wakeup packed onto
+	 * the currently running waker CPU should wait for the waker to sleep
+	 * instead of firing IPI5+IPI0 to wake a sleeping sibling core out of
+	 * deep C2.
+	 */
+	if (!is_idle && !no_wake_sync &&
+	    test_task_flag(taskc, LAVD_FLAG_IS_SYNC_WAKEUP) &&
+	    cpu == bpf_get_smp_processor_id() &&
+	    is_quiet_powersave_idle() &&
+	    task_uclamp_min(p) == 0)
+		return;
+
+	/*
 	 * Kick @cpu when it is physically idle right now. If @cpu is a remote
 	 * CPU that was claimed idle in select_cpu() but got preempted by an RT
-	 * task before enqueue completed, fall through to wake an idle active
-	 * or overflow sibling in @cpuc->cpdom_id instead of dropping the kick
-	 * on the busy RT CPU. On the local CPU inside put_prev_task_scx()
-	 * where rq->curr is still @p while the idle hint is set, use
-	 * SCX_KICK_PREEMPT.
+	 * task before enqueue completed, fall through to wake an idle sibling
+	 * in @cpuc->cpdom_id instead of dropping the kick on the busy RT CPU.
+	 * On the local CPU inside put_prev_task_scx() where rq->curr is still
+	 * @p while the idle hint is set, use SCX_KICK_PREEMPT.
 	 */
 	if (is_cpu_idle_now(cpu)) {
 		scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
@@ -1214,15 +1268,24 @@ kick_cpu_out:
 		return;
 	}
 
+	/*
+	 * If @cpu itself is busy (e.g. running an RT or kworker thread), wake
+	 * an idle sibling in @cpuc->cpdom_id. Only pull compacted-off CPUs
+	 * into overflow for interactive QoS or LAUNCH tasks so background
+	 * work never breaks deep C-states on compacted clusters.
+	 */
 	if (use_cpdom_dsq()) {
 		struct bpf_cpumask *cpd_mask, *active, *ovrflw;
+		bool allow_ext = is_interactive_qos_task(p) ||
+				 task_uclamp_min(p) >= LAVD_UCLAMP_LAUNCH_THRES;
 		int i;
+
+		if (is_quiet_powersave_idle() && !allow_ext)
+			return;
 
 		bpf_rcu_read_lock();
 		cpd_mask = MEMBER_VPTR(cpdom_cpumask, [cpuc->cpdom_id]);
 		if (cpd_mask) {
-			active = active_cpumask;
-			ovrflw = ovrflw_cpumask;
 			bpf_for(i, 0, nr_cpu_ids) {
 				bool in_active, in_ovrflw;
 
@@ -1233,15 +1296,21 @@ kick_cpu_out:
 				    !is_cpu_idle_now(i))
 					continue;
 
+				active = active_cpumask;
+				ovrflw = ovrflw_cpumask;
 				in_active = active &&
 					bpf_cpumask_test_cpu(i, cast_mask(active));
 				in_ovrflw = ovrflw &&
 					bpf_cpumask_test_cpu(i, cast_mask(ovrflw));
-				if (in_active || in_ovrflw) {
-					scx_bpf_kick_cpu(i, SCX_KICK_IDLE);
-					bpf_rcu_read_unlock();
-					return;
+				if (!in_active && !in_ovrflw) {
+					if (!allow_ext)
+						continue;
+					if (ovrflw)
+						ovrflw_test_and_set(ovrflw, i);
 				}
+				scx_bpf_kick_cpu(i, SCX_KICK_IDLE);
+				bpf_rcu_read_unlock();
+				return;
 			}
 		}
 		bpf_rcu_read_unlock();
@@ -1334,7 +1403,7 @@ int enqueue_cb(struct task_struct __arg_trusted *p, task_ctx *taskc)
 	 */
 	if (is_effectively_pinned(taskc) && (taskc->pinned_cpu_id == -ENOENT)) {
 		taskc->pinned_cpu_id = cpu;
-		taskc->pinned_demand = calc_task_invr_demand(taskc, cpuc);
+		taskc->pinned_demand = calc_task_invr_demand(p, taskc, cpuc);
 		__sync_fetch_and_add(&cpuc->nr_pinned_tasks, 1);
 		__sync_fetch_and_add(&cpuc->cpuperf_pinned,
 				     taskc->pinned_demand);
@@ -1640,6 +1709,22 @@ void BPF_STRUCT_OPS(lavd_dispatch, s32 cpu, struct task_struct *prev)
 		 * active or overflow set, extend the overflow set and go.
 		 */
 		taskc_prev = get_task_ctx(prev);
+		if (taskc_prev && (prev->scx.flags & SCX_TASK_QUEUED) != 0) {
+			bool prev_qos = is_interactive_qos_task(prev);
+			bool keep_mid_fps = cpuc->big_core &&
+				!is_turbo_cpu(cpu) &&
+				is_active_fps_task(prev, taskc_prev, prev_qos,
+						   false);
+			bool keep_launch = cpuc->big_core && prev_qos &&
+				task_uclamp_min(prev) >=
+					LAVD_UCLAMP_LAUNCH_THRES;
+
+			if (keep_mid_fps || keep_launch) {
+				ovrflw_test_and_set(ovrflw, cpu);
+				bpf_rcu_read_unlock();
+				goto consume_out;
+			}
+		}
 		if (taskc_prev &&
 		    is_affinitized(prev) &&
 		    bpf_cpumask_test_cpu(cpu, prev->cpus_ptr) &&
@@ -1693,8 +1778,8 @@ void BPF_STRUCT_OPS(lavd_dispatch, s32 cpu, struct task_struct *prev)
 	 * relying on another possibly-sleeping overflow CPU.
 	 */
 	if (!try_consume && nr_cpdoms > 1 &&
-	    (scx_bpf_dsq_nr_queued(cpdom_to_dsq(cpuc->cpdom_id)) != 0 ||
-	     scx_bpf_dsq_nr_queued(cpdom_to_turb_dsq(cpuc->cpdom_id)) != 0)) {
+	    (scx_bpf_dsq_nr_queued(cpdom_to_dsq(cpuc->cpdom_id)) ||
+	     scx_bpf_dsq_nr_queued(cpdom_to_turb_dsq(cpuc->cpdom_id)))) {
 		struct bpf_cpumask *cpd_mask;
 
 		cpd_mask = MEMBER_VPTR(cpdom_cpumask, [cpuc->cpdom_id]);
@@ -1785,7 +1870,15 @@ void BPF_STRUCT_OPS(lavd_runnable, struct task_struct *p, u64 enq_flags)
 	if (is_ksoftirqd(waker))
 		return;
 
-	if ((p->real_parent != waker->real_parent))
+	/*
+	 * Propagate latency criticality within the same thread group, or
+	 * across processes when an interactive QoS endpoint (e.g. Android
+	 * Input -> UIThread -> RenderThread -> SurfaceFlinger Binder IPC) is
+	 * involved, while isolating unrelated background zygote processes.
+	 */
+	if (p->tgid != waker->tgid &&
+	    !is_interactive_qos_task(p) &&
+	    !is_interactive_qos_task(waker))
 		return;
 
 	if (is_kernel_task(p) != is_kernel_task(waker))
@@ -1842,6 +1935,15 @@ void BPF_STRUCT_OPS(lavd_runnable, struct task_struct *p, u64 enq_flags)
 	if (waker_taskc->lat_cri_wakee < p_taskc->lat_cri)
 		waker_taskc->lat_cri_wakee = p_taskc->lat_cri;
 
+	if (waker->tgid == p->tgid &&
+	    ((waker->pid == waker->tgid &&
+	      waker_taskc->run_freq >= LAVD_INTERACTIVE_FPS_THRES &&
+	      is_interactive_qos_task(waker)) ||
+	     test_task_flag(waker_taskc, LAVD_FLAG_INTERACTIVE_HELPER)) &&
+	    p->static_prio <= 120 && p->nr_cpus_allowed > 2 &&
+	    (p->flags & (PF_KTHREAD | PF_WQ_WORKER | PF_IO_WORKER)) == 0)
+		set_task_flag(p_taskc, LAVD_FLAG_INTERACTIVE_HELPER);
+
 	/*
 	 * Collect additional information when the scheduler is monitored.
 	 */
@@ -1862,12 +1964,17 @@ void BPF_STRUCT_OPS(lavd_runnable, struct task_struct *p, u64 enq_flags)
  * end before a raised target reaches the clock.
  */
 static __always_inline
-u32 calc_cpuperf_boost(task_ctx *taskc, u32 util)
+u32 calc_cpuperf_boost(const struct task_struct *p, task_ctx *taskc,
+		       struct cpu_ctx *cpuc, u32 util)
 {
-	u32 avg, max, pc;
+	u32 avg, max, pc, boost;
 
 	if (!have_little_core ||
 	    taskc->avg_runtime_wall < LAVD_CPUPERF_BOOST_MIN_RUN_NS) {
+		return 0;
+	}
+	if (power_mode == LAVD_PM_POWERSAVE && !cpuc->big_core &&
+	    sys_stat.nr_active <= LAVD_QUIET_IDLE_MAX_CPUS) {
 		return 0;
 	}
 
@@ -1878,7 +1985,12 @@ u32 calc_cpuperf_boost(task_ctx *taskc, u32 util)
 	    pc <= avg + ((max - avg) >> LAVD_CPUPERF_BOOST_BAR_SHIFT)) {
 		return 0;
 	}
-	return (u64)util * (min(pc, max) - avg) / (max - avg);
+	boost = (u32)((u64)util * (min(pc, max) - avg) / (max - avg));
+	if (is_interactive_qos_task(p) && cpuc->big_core)
+		return boost >> 1;
+	if (power_mode == LAVD_PM_POWERSAVE)
+		return boost >> 3;
+	return boost >> 2;
 }
 
 void BPF_STRUCT_OPS(lavd_running, struct task_struct *p)
@@ -1947,10 +2059,14 @@ void BPF_STRUCT_OPS(lavd_running, struct task_struct *p)
 	 * pinned @p is left out of the pinned average unboosted, so its boost
 	 * applies only while it runs.
 	 */
-	util = calc_task_invr_demand(taskc, cpuc);
-	WRITE_ONCE(cpuc->cpuperf_floor,
-		   min(util + calc_cpuperf_boost(taskc, util),
-		       scx_bpf_cpuperf_cap(cpuc->cpu_id)));
+	{
+		u32 cap = scx_bpf_cpuperf_cap(cpuc->cpu_id);
+		u32 floor;
+
+		util = calc_task_invr_demand(p, taskc, cpuc);
+		floor = min(util + calc_cpuperf_boost(p, taskc, cpuc, util), cap);
+		WRITE_ONCE(cpuc->cpuperf_floor, floor);
+	}
 	WRITE_ONCE(cpuc->cpuperf_floor_pinned,
 		   (taskc->pinned_cpu_id == cpuc->cpu_id) ?
 		   taskc->pinned_demand : 0);
@@ -2106,6 +2222,9 @@ void BPF_STRUCT_OPS(lavd_quiescent, struct task_struct *p, u64 deq_flags)
 	 */
 	if (!(deq_flags & SCX_DEQ_SLEEP))
 		return;
+
+	if (taskc->run_freq < 10)
+		reset_task_flag(taskc, LAVD_FLAG_INTERACTIVE_HELPER);
 
 	/* mark the task as sleeping in the duty-cycle ravg */
 	now = scx_bpf_now();
@@ -2292,9 +2411,10 @@ void BPF_STRUCT_OPS(lavd_update_idle, s32 cpu, bool idle)
 			 * Enqueues that saw the hint off did not kick;
 			 * re-kick if work is queued. Otherwise, on non-turbo
 			 * domains release our cpuperf vote on idle entry:
-			 * always on LITTLE in powersave, and on shared big
-			 * domains only while a sibling core is busy (avoiding
-			 * governor rate-limit lockouts during all-idle gaps).
+			 * always on LITTLE in powersave (matching sched_pixel
+			 * update_freq_on_idle), and on MID/active-LITTLE only
+			 * while a sibling core is busy (avoiding 1 ms
+			 * up_rate_limit_us lockouts during all-idle gaps).
 			 */
 			if (queued_on_cpu(cpuc)) {
 				scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);

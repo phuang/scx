@@ -424,6 +424,7 @@ static s32 find_cpu_for_ovrflw_extend(struct pick_ctx *ctx)
 	const volatile u16 *cpu_order;
 	const struct cpumask *online_mask;
 	struct bpf_cpumask *online_src_mask, *ovrflw;
+	u32 uclamp_min;
 	s32 cpu, prev_llc;
 	unsigned int i;
 
@@ -437,6 +438,8 @@ static s32 find_cpu_for_ovrflw_extend(struct pick_ctx *ctx)
 	 */
 	if (sys_stat.nr_active >= nr_cpus_onln)
 		return -ENOENT;
+
+	uclamp_min = task_uclamp_min(ctx->p);
 
 	/* Anchor LLC for proximity to prev_cpu. */
 	prev_llc = topo_cpu_to_llc_id(ctx->prev_cpu);
@@ -470,6 +473,36 @@ static s32 find_cpu_for_ovrflw_extend(struct pick_ctx *ctx)
 			continue;
 		if (!have_little_core && topo_cpu_to_llc_id(cpu) != prev_llc)
 			continue;
+		/*
+		 * During quiet powersave Tier-0 idle, keep non-interactive
+		 * background threads packed on LITTLE cores, while allowing
+		 * interactive QoS or launch-boosted tasks to wake MID
+		 * immediately whenever both LITTLE cores are busy.
+		 */
+		if (no_use_em == 0 && is_big_cpu(cpu) &&
+		    is_quiet_powersave_idle() &&
+		    !is_interactive_qos_task(ctx->p) &&
+		    uclamp_min < LAVD_UCLAMP_LAUNCH_THRES &&
+		    sys_stat.nr_queued_task < 3)
+			continue;
+		/*
+		 * On Energy-Model platforms, avoid pulling expensive prime/turbo
+		 * cores into overflow during light loads unless queues build up
+		 * or a high uclamp_min launch boost arrives.
+		 */
+		if (no_use_em == 0 && is_turbo_cpu(cpu) &&
+		    power_mode != LAVD_PM_PERFORMANCE &&
+		    uclamp_min < LAVD_UCLAMP_LAUNCH_THRES &&
+		    sys_stat.nr_queued_task < 4 &&
+		    sys_stat.avg_util_invr < p2s(40) &&
+		    ctx->taskc->util_est < p2s(75))
+			continue;
+		/*
+		 * An overflow core outside the active pool was chosen: wake
+		 * the relaxed 100 ms idle timer so core compaction promotes
+		 * active_cpumask promptly (background cpuset 0-1 tasks never
+		 * reach here and leave the 10 Hz idle timer undisturbed).
+		 */
 		wake_sys_stat_timer();
 		return cpu;
 	}
@@ -638,6 +671,39 @@ bool can_run_on_domain(struct pick_ctx *ctx, s64 cpdom)
 	return false;
 }
 
+/*
+ * True for unboosted LITTLE-tier tasks during quiet powersave Home Idle.
+ * Packing these wakeups onto CPU 0 (or the awake sync waker) keeps the
+ * sibling LITTLE core in deep C2 and reduces cross-core DSU/L3 traffic.
+ */
+static __always_inline bool
+is_quiet_idle_little(const struct pick_ctx *ctx)
+{
+	return is_quiet_powersave_idle() &&
+	       !ctx->is_task_big &&
+	       task_uclamp_min(ctx->p) == 0;
+}
+
+/*
+ * Return true when @p should avoid turbo/prime CPUs outside PERFORMANCE
+ * mode (preventing interactive threads from sticking to a rail-gated
+ * sleeping turbo core with ~2 ms cpuidle exit latency while MID cores
+ * sit idle).
+ */
+static __always_inline bool
+should_skip_turbo_for_task(const struct task_struct *p)
+{
+	return have_turbo_core &&
+	       power_mode != LAVD_PM_PERFORMANCE &&
+	       task_uclamp_min(p) < LAVD_UCLAMP_LAUNCH_THRES;
+}
+
+static __always_inline bool
+is_turbo_skipped_for_task(const struct task_struct *p, s32 cpu)
+{
+	return is_turbo_cpu(cpu) && should_skip_turbo_for_task(p);
+}
+
 static __always_inline
 bool test_cpu_stickable(struct pick_ctx *ctx, struct sticky_ctx *sctx,
 			s32 cpu, bool is_task_big)
@@ -648,7 +714,8 @@ bool test_cpu_stickable(struct pick_ctx *ctx, struct sticky_ctx *sctx,
 		if (!cpuc || sctx->i_m >= 2 || sctx->i_nm >= 2)
 			return false;
 
-		if (is_task_big == cpuc->big_core)
+		if (is_task_big == cpuc->big_core &&
+		    !is_turbo_skipped_for_task(ctx->p, cpu))
 			sctx->cpuc_match[sctx->i_m++] = cpuc;
 		else
 			sctx->cpuc_not_match[sctx->i_nm++] = cpuc;
@@ -676,15 +743,18 @@ bool is_sync_wakeup(struct pick_ctx *ctx)
 }
 
 /*
- * Find an eligible compute domain matching @want_big when @p's previous
- * and sync-waker CPUs sit in the opposite core tier, so tasks whose
- * performance criticality changed can migrate across tiers.
+ * Find an eligible compute domain matching @want_big when @p's previous and
+ * sync-waker CPUs sit in the opposite core tier, so promoted interactive
+ * threads do not stay trapped on LITTLE and demoted tasks return to LITTLE.
  */
 static s64 find_matching_cpdom(struct pick_ctx *ctx, bool want_big)
 {
+	struct bpf_cpumask *cpd_mask, *turbo;
+	bool skip_turbo = should_skip_turbo_for_task(ctx->p);
 	struct cpdom_ctx *cpdc;
 	u64 id;
 
+	turbo = turbo_cpumask;
 	bpf_for(id, 0, nr_cpdoms) {
 		if (id >= LAVD_CPDOM_MAX_NR)
 			break;
@@ -692,6 +762,11 @@ static s64 find_matching_cpdom(struct pick_ctx *ctx, bool want_big)
 		if (!cpdc || !cpdc->is_valid)
 			continue;
 		if ((cpdc->is_big != 0) != want_big)
+			continue;
+		if (skip_turbo && turbo &&
+		    (cpd_mask = MEMBER_VPTR(cpdom_cpumask, [id])) &&
+		    bpf_cpumask_intersects(cast_mask(turbo),
+					   cast_mask(cpd_mask)))
 			continue;
 		if (can_run_on_domain(ctx, id))
 			return (s64)id;
@@ -753,8 +828,9 @@ s32 find_sticky_cpu_and_cpdom(struct pick_ctx *ctx, s64 *sticky_cpdom)
 	}
 
 	/*
-	 * Before falling back to a mismatched tier, prefer an active/overflow
-	 * domain matching @ctx->is_task_big.
+	 * Before falling back to a mismatched tier (e.g. a promoted UI/Render
+	 * thread whose prev_cpu was LITTLE), prefer an active/overflow domain
+	 * matching @ctx->is_task_big.
 	 */
 	match_cpdom = find_matching_cpdom(ctx, ctx->is_task_big);
 	if (match_cpdom >= 0) {
@@ -998,6 +1074,8 @@ s32 pick_idle_cpu(struct pick_ctx *ctx, bool extend_ovrflw, bool *is_idle)
 	s64 sticky_cpdom = -ENOENT;
 	struct cpdom_ctx *cpdc;
 	bool sticky_has_idle, nbr_busy = false;
+	bool interactive, helper, active_fps;
+	u32 uclamp_min;
 
 	/*
 	 * At the high level, the idle CPU selection policy considers the
@@ -1091,18 +1169,36 @@ s32 pick_idle_cpu(struct pick_ctx *ctx, bool extend_ovrflw, bool *is_idle)
 	/* NOTE: Now task @p is not a per-CPU task. */
 
 	/*
-	 * Classify @p's target core tier before the warm-CPU shortcut so
-	 * asymmetric big.LITTLE tasks only stick to prev_cpu when its core
-	 * type matches the task type.
+	 * Classify whether @p belongs on a big/MID tier before the warm-CPU
+	 * shortcut so asymmetric big.LITTLE tasks only stick to prev_cpu when
+	 * its core tier matches @p's current demand (preventing background
+	 * tasks from remaining trapped on MID while LITTLE cores sit idle).
 	 */
-	ctx->is_task_big = is_perf_cri(ctx->taskc);
+	uclamp_min = task_uclamp_min(ctx->p);
+	interactive = is_interactive_qos_task(ctx->p);
+	helper = test_task_flag(ctx->taskc, LAVD_FLAG_INTERACTIVE_HELPER);
+	active_fps = is_active_fps_task(ctx->p, ctx->taskc, interactive, helper);
+	{
+		bool active_ui = interactive &&
+				 (ctx->p->pid == ctx->p->tgid ||
+				  ctx->taskc->util_est >= p2s(6));
+
+		ctx->is_task_big = is_perf_cri(ctx->taskc) ||
+				   uclamp_min >= LAVD_UCLAMP_LAUNCH_THRES ||
+				   active_fps ||
+				   (sys_stat.nr_active > LAVD_QUIET_IDLE_MAX_CPUS &&
+				    (active_ui || helper));
+	}
 
 	/*
 	 * Warm-CPU preference: Prefer the previous CPU while its cache and TLB
 	 * are still warm, provided its core tier matches @ctx->is_task_big on
-	 * asymmetric big.LITTLE systems.
+	 * asymmetric big.LITTLE systems. Skip during quiet powersave Home Idle
+	 * so wakeups pack onto the awake sync waker or CPU 0 instead of waking
+	 * the sleeping sibling LITTLE core via IPI.
 	 */
 	if (warm_cpu_ns != 0 && ctx->prev_cpu >= 0 &&
+	    !is_quiet_idle_little(ctx) &&
 	    bpf_cpumask_test_cpu(ctx->prev_cpu, cast_mask(ctx->active)) &&
 	    bpf_cpumask_test_cpu(ctx->prev_cpu, ctx->p->cpus_ptr) &&
 	    !warm_cpu_turbulent_for(ctx)) {
@@ -1110,7 +1206,9 @@ s32 pick_idle_cpu(struct pick_ctx *ctx, bool extend_ovrflw, bool *is_idle)
 		bool tier_match = !have_little_core ||
 				  (cpuc_prev != NULL &&
 				   (cpuc_prev->big_core != 0) ==
-				   ctx->is_task_big);
+				   ctx->is_task_big &&
+				   !is_turbo_skipped_for_task(ctx->p,
+							      ctx->prev_cpu));
 
 		if (tier_match) {
 			if (claim_idle_cpu(ctx->prev_cpu)) {
@@ -1156,6 +1254,38 @@ s32 pick_idle_cpu(struct pick_ctx *ctx, bool extend_ovrflw, bool *is_idle)
 	/* NOTE: Now task @p can run on either active or overflow set. */
 
 	/*
+	 * During quiet powersave Home Idle:
+	 * - Pack synchronous wakeups onto the already-awake waker LITTLE CPU
+	 *   (whether waker_cpu == prev_cpu or != prev_cpu) to avoid waking the
+	 *   sleeping sibling LITTLE core via IPI.
+	 * - Pack async wakeups onto the lowest active LITTLE core (CPU 0) when
+	 *   idle so CPU 1 stays in deep C2 and L1/L2 stays warm on one core;
+	 *   concurrent wakeups fall through immediately to CPU 1.
+	 */
+	if (is_quiet_idle_little(ctx) && ctx->a_mask) {
+		if (!no_wake_sync && is_sync_wakeup(ctx)) {
+			s32 wcpu = bpf_get_smp_processor_id();
+			struct cpu_ctx *cpuc_waker = get_cpu_ctx_id(wcpu);
+
+			if ((u32)wcpu < nr_cpu_ids && cpuc_waker &&
+			    !cpuc_waker->big_core &&
+			    bpf_cpumask_test_cpu(wcpu,
+						 cast_mask(ctx->a_mask)) &&
+			    !queued_on_cpu(cpuc_waker)) {
+				cpu = wcpu;
+				goto unlock_out;
+			}
+		} else {
+			s32 fcpu = bpf_cpumask_first(cast_mask(ctx->a_mask));
+
+			if ((u32)fcpu < nr_cpu_ids && claim_idle_cpu(fcpu)) {
+				cpu = fcpu;
+				goto idle_out;
+			}
+		}
+	}
+
+	/*
 	 * For preemption-vulnerable tasks, repartition the active/overflow
 	 * masks so the idle CPU search prefers non-turbulent CPUs with
 	 * sufficient latency headroom.
@@ -1170,6 +1300,83 @@ s32 pick_idle_cpu(struct pick_ctx *ctx, bool extend_ovrflw, bool *is_idle)
 	 * to set an anchor for proximity.
 	 */
 	ctx->sync_waker_cpu = -ENOENT;
+	/*
+	 * Fast-path overflow promotion for high-uclamp launch boosts (>= 60%)
+	 * onto an idle turbo/prime core, and for sustained >= 35 Hz interactive
+	 * UI/Render/helper threads onto an idle non-turbo MID core across brief
+	 * coasting dips without waiting for the sys_stat compaction interval.
+	 */
+	if (uclamp_min >= LAVD_UCLAMP_LAUNCH_THRES) {
+		wake_sys_stat_timer();
+		if (extend_ovrflw && have_turbo_core && turbo_cpumask &&
+		    interactive &&
+		    (ctx->taskc->util_est >= p2s(12) ||
+		     sys_stat.avg_util_invr >= p2s(6))) {
+			s32 tcpu = bpf_cpumask_any_and_distribute(
+				cast_mask(turbo_cpumask), ctx->p->cpus_ptr);
+
+			if ((u32)tcpu < nr_cpu_ids &&
+			    (claim_idle_cpu(tcpu) || is_cpu_idle_now(tcpu))) {
+				ovrflw_test_and_set(ctx->ovrflw, tcpu);
+				cpu = tcpu;
+				goto idle_out;
+			}
+		}
+	} else if (active_fps && extend_ovrflw && have_little_core &&
+		   big_cpumask &&
+		   sys_stat.nr_active <= LAVD_QUIET_IDLE_MAX_CPUS) {
+		/*
+		 * Keep >= 35 Hz interactive UI/Render threads on MID across
+		 * brief fling-coasting dips without waking turbo/BIG cores.
+		 */
+		s32 mcpu = -ENOENT;
+
+		if (have_turbo_core && turbo_cpumask)
+			bpf_cpumask_xor(ctx->temp_mask,
+					cast_mask(big_cpumask),
+					cast_mask(turbo_cpumask));
+		else
+			bpf_cpumask_copy(ctx->temp_mask,
+					 cast_mask(big_cpumask));
+		/*
+		 * Prefer prev_cpu (warm L1/L2) or the lowest-index MID core to
+		 * consolidate pipelined UI/Render threads onto 1-2 MID cores
+		 * instead of waking all MID cores.
+		 */
+		if ((u32)ctx->prev_cpu < nr_cpu_ids &&
+		    bpf_cpumask_test_cpu(ctx->prev_cpu,
+					 cast_mask(ctx->temp_mask)) &&
+		    bpf_cpumask_test_cpu(ctx->prev_cpu, ctx->p->cpus_ptr) &&
+		    (claim_idle_cpu(ctx->prev_cpu) ||
+		     is_cpu_idle_now(ctx->prev_cpu))) {
+			mcpu = ctx->prev_cpu;
+		} else {
+			s32 fcpu;
+
+			bpf_cpumask_and(ctx->temp_mask,
+					cast_mask(ctx->temp_mask),
+					ctx->p->cpus_ptr);
+			fcpu = bpf_cpumask_first(cast_mask(ctx->temp_mask));
+
+			if ((u32)fcpu < nr_cpu_ids &&
+			    (claim_idle_cpu(fcpu) || is_cpu_idle_now(fcpu))) {
+				mcpu = fcpu;
+			} else {
+				s32 rcpu = bpf_cpumask_any_distribute(
+					cast_mask(ctx->temp_mask));
+				if ((u32)rcpu < nr_cpu_ids &&
+				    (claim_idle_cpu(rcpu) ||
+				     is_cpu_idle_now(rcpu)))
+					mcpu = rcpu;
+			}
+		}
+		if ((u32)mcpu < nr_cpu_ids) {
+			ovrflw_test_and_set(ctx->ovrflw, mcpu);
+			wake_sys_stat_timer();
+			cpu = mcpu;
+			goto idle_out;
+		}
+	}
 	sticky_cpu = find_sticky_cpu_and_cpdom(ctx, &sticky_cpdom);
 
 	/*

@@ -13,6 +13,7 @@ bool is_perf_cri(task_ctx *taskc);
 extern bool			have_little_core;
 extern bool			have_turbo_core;
 extern const volatile bool	is_smt_active;
+extern const volatile u8	no_use_em;
 extern volatile int		power_mode;
 
 extern u64			total_max_capacity;
@@ -29,6 +30,13 @@ int update_next_cpufreq_rate_limit(void);
 int warn_cpufreq_rate_limit_err(void);
 int send_cpuperf_target(struct cpu_ctx *cpuc, u64 now, u32 mode);
 bool cpdom_has_busy_cpu(u64 cpdom_id);
+
+static __always_inline bool is_quiet_powersave_idle(void)
+{
+	return power_mode == LAVD_PM_POWERSAVE &&
+	       sys_stat.nr_active <= LAVD_QUIET_IDLE_MAX_CPUS &&
+	       sys_stat.avg_util_invr < LAVD_QUIET_IDLE_UTIL_THRES;
+}
 
 const volatile u16 *get_cpu_order(void);
 void update_effective_capacity(struct cpu_ctx *cpuc);

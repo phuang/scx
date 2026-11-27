@@ -321,8 +321,19 @@ static int calc_nr_active_cpus(void)
 					if (!cpuc || !cpuc->is_online)
 						continue;
 
-					eff_cap = cpuc->effective_capacity; 
-					sum_eff_cap += (eff_cap * LAVD_CC_PER_CPU_UTIL) >> LAVD_SHIFT;
+					eff_cap = cpuc->effective_capacity;
+					/*
+					 * Keep Home Idle and minor background
+					 * sync bursts packed on Tier-0 LITTLE
+					 * (up to 45% of nominal LITTLE max,
+					 * ~166 invr capacity), while active_fps
+					 * and sustained scroll loads (>= 350)
+					 * promote cleanly to MID+LITTLE.
+					 */
+					if (have_little_core && !cpuc->big_core)
+						sum_eff_cap += (eff_cap * p2s(45)) >> LAVD_SHIFT;
+					else
+						sum_eff_cap += (eff_cap * LAVD_CC_PER_CPU_UTIL) >> LAVD_SHIFT;
 					if (sum_eff_cap >= req_cap) {
 						WRITE_ONCE(pco_idx, i);
 						return pco_nr_primary[i];
@@ -480,24 +491,17 @@ int do_core_compaction(void)
 			} else {
 				if (!bpf_cpumask_test_cpu(cpu, cast_mask(ovrflw)))
 					continue;
-				/* This CPU is in the overflow set. */
-
-				if ((bpf_get_prandom_u32() %
-				     LAVD_CC_CPU_PIN_INTERVAL_DIV) == 0) {
-					/*
-					 * This is the case when a CPU belongs to the
-					 * overflow set even though that CPU was not an
-					 * overflow set initially. This can happen only
-					 * when a pinned userspace task ran on this
-					 * CPU. In this case, we keep the CPU in an
-					 * overflow set since the CPU will be used
-					 * anyway for the task. This will promote equal
-					 * use of all used CPUs, lowering the energy
-					 * consumption by avoiding a few CPUs being
-					 * turbo-boosted. Hence, we do not clear the
-					 * overflow cpumask here for a while,
-					 * approximately for LAVD_CC_CPU_PIN_INTERVAL.
-					 */
+				/*
+				 * Reclaim prime/turbo or quiet-idle overflow
+				 * CPUs immediately; retain active-burst MID
+				 * overflow CPUs for ~80 ms (1/8 decay) instead
+				 * of upstream's inverted 24/25 immediate clear.
+				 */
+				if ((power_mode == LAVD_PM_POWERSAVE &&
+				     nr_active <= LAVD_QUIET_IDLE_MAX_CPUS) ||
+				    (is_turbo_cpu(cpu) &&
+				     power_mode == LAVD_PM_POWERSAVE) ||
+				    (bpf_get_prandom_u32() % 8) == 0) {
 					ovrflw_test_and_clear(ovrflw, cpu);
 					continue;
 				}
@@ -505,18 +509,17 @@ int do_core_compaction(void)
 		}
 
 		/*
-		 * Avoid sending redundant IPIs every 10 ms to sleeping CPUs
+		 * Avoid blasting redundant IPIs every 10 ms to sleeping CPUs
 		 * that were already active and have no pending work queued.
 		 */
 		if ((u32)cpuc->cpdom_id >= LAVD_CPDOM_MAX_NR)
 			continue;
 		if (!was_on ||
-		    scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL_ON | cpu) != 0 ||
-		    (use_per_cpu_dsq() &&
-		     scx_bpf_dsq_nr_queued(cpu_to_dsq(cpu)) != 0) ||
+		    scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL_ON | cpu) ||
+		    (use_per_cpu_dsq() && scx_bpf_dsq_nr_queued(cpu_to_dsq(cpu))) ||
 		    (use_cpdom_dsq() &&
-		     (scx_bpf_dsq_nr_queued(cpdom_to_dsq(cpuc->cpdom_id)) != 0 ||
-		      scx_bpf_dsq_nr_queued(cpdom_to_turb_dsq(cpuc->cpdom_id)) != 0))) {
+		     (scx_bpf_dsq_nr_queued(cpdom_to_dsq(cpuc->cpdom_id)) ||
+		      scx_bpf_dsq_nr_queued(cpdom_to_turb_dsq(cpuc->cpdom_id))))) {
 			scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
 		}
 
@@ -739,29 +742,24 @@ int update_thr_perf_cri(void)
 	 */
 	little_core_scale = LAVD_SCALE - cur_big_core_scale;
 	if (little_core_scale < p2s(50)) {
-		/*
-		 *   min_perf_cri
-		 *   |         avg_perf_cri
-		 *   |         |                       max_perf_cri
-		 *   |         |                       |
-		 *   <--------><----------------------->
-		 *   |         \                       |
-		 *   |          \                      |
-		 *   |           \                     |
-		 *   |            \                    |
-		 *   |             \                   |
-		 *   |              \                  |
-		 *   <-///-><--------+----------------->
-		 *   |     |         |                 |
-		 *   |     |         512               1024
-		 *   |     little_core_scale
-		 *   0
-		 *
-		 * thr = min + (((avg - min) / 512) * little_core_scale)
-		 */
-		delta = (sys_stat.avg_perf_cri - sys_stat.min_perf_cri);
-		diff = (delta * little_core_scale) / (LAVD_SCALE >> 1);
-		thr = sys_stat.min_perf_cri + diff;
+		if (power_mode != LAVD_PM_PERFORMANCE) {
+			/*
+			 * On mobile big.LITTLE SoCs with small LITTLE clusters
+			 * (e.g. 2 LITTLE + 4 MID), capacity-proportional
+			 * scaling pushes thr_perf_cri far below avg_perf_cri,
+			 * classifying low-duty background tasks as big-core
+			 * tasks while LITTLE cores sit idle. Anchor at 112.5%
+			 * of avg_perf_cri so non-interactive background tasks
+			 * pack on LITTLE first; active UI/Render and helper
+			 * threads explicitly route to MID.
+			 */
+			thr = sys_stat.avg_perf_cri +
+			      (sys_stat.avg_perf_cri >> 3);
+		} else {
+			delta = (sys_stat.avg_perf_cri - sys_stat.min_perf_cri);
+			diff = (delta * little_core_scale) / (LAVD_SCALE >> 1);
+			thr = sys_stat.min_perf_cri + diff;
+		}
 	}
 	else {
 		/*
@@ -1300,17 +1298,26 @@ int send_cpuperf_target(struct cpu_ctx *cpuc, u64 now, u32 mode)
 		break;
 	case LAVD_CPUPERF_IDLE:
 		/*
-		 * Release rq->scx.cpuperf_target to 0 upon entering idle so
+		 * Release rq->scx.cpuperf_target to 0 upon entering idle
+		 * (mirroring schedutil/sched_pixel's update_freq_on_idle) so
 		 * idle sibling cores never pin a shared-clock cluster high.
 		 * On LITTLE, obey rate_limit so rapid <1 ms wakeups never
-		 * thrash the clock rail. On big/mid cores (called only when
-		 * a sibling is busy), clear rq->scx.cpuperf_target immediately
-		 * so short frames do not pin sibling cores high.
+		 * thrash the PLL/DSU-DVFS rail, and clear stale cpuperf_target
+		 * in quiet powersave so micro-wakeups stay at Fmin. On MID
+		 * (called only when a sibling is busy), always clear
+		 * rq->scx.cpuperf_target immediately so <1 ms frames do not
+		 * pin sibling MID cores high.
 		 */
-		if (!cpuc->big_core && !rate_ok) {
-			if (cur != 0)
-				WRITE_ONCE(cpuc->cpuperf_drop_pending, 1);
-			return 0;
+		if (!cpuc->big_core) {
+			if (!rate_ok) {
+				if (cur != 0)
+					WRITE_ONCE(cpuc->cpuperf_drop_pending,
+						   1);
+				return 0;
+			}
+			if (power_mode == LAVD_PM_POWERSAVE &&
+			    sys_stat.nr_active <= LAVD_QUIET_IDLE_MAX_CPUS)
+				WRITE_ONCE(cpuc->cpuperf_target, 0);
 		}
 		target = 0;
 		send = (cur == LAVD_CPUPERF_UNSET) || (cur != 0);

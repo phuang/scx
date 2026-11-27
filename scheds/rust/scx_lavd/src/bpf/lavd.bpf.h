@@ -7,6 +7,7 @@
 #define __LAVD_H
 
 #include <scx/common.bpf.h>
+#include <bpf/bpf_core_read.h>
 #include <bpf_arena_common.bpf.h>
 #include <lib/ravg.h>
 #include <lib/sdt_task.h>
@@ -134,8 +135,13 @@ enum consts_internal {
 	LAVD_CPU_CONGESTED_THRES	= 1, /* the CPU is congested when one or more tasks are waiting across its DSQs */
 
 	LAVD_LB_NEAR_DIST		= 1,	/* force stealing scans only the nearest distance */
-	LAVD_FORCE_STEAL_BACKOFF_NS	= 1000000ULL,	/* 1 ms */
-	LAVD_QUIET_IDLE_MAX_CPUS	= 2,	/* active CPUs during quiet idle */
+	LAVD_FORCE_STEAL_BACKOFF_NS	= 250000ULL,	/* 250 us */
+
+	/* Mobile/asymmetric QoS & quiet-idle thresholds. */
+	LAVD_UCLAMP_LAUNCH_THRES	= p2s(60), /* uclamp_min >= 60% routes to turbo/BIG */
+	LAVD_INTERACTIVE_FPS_THRES	= 35,	   /* >= 35 Hz active interactive frame rate */
+	LAVD_QUIET_IDLE_UTIL_THRES	= p2s(3),  /* < 3% invariant SoC load = quiet idle */
+	LAVD_QUIET_IDLE_MAX_CPUS	= 2,	   /* active LITTLE CPUs during quiet idle */
 
 	LAVD_FUTEX_OP_INVALID		= -1,
 };
@@ -170,6 +176,7 @@ enum consts_flags {
 	LAVD_FLAG_DOMAIN_PINNED		= (0x1 << 15), /* task's cpumask is confined to a single compute domain */
 	LAVD_FLAG_IS_EFFECTIVELY_PINNED	= (0x1 << 16), /* effective cpumask weight is 1 (permanent or migrate-disable) */
 	LAVD_FLAG_WARM_CPU		= (0x1 << 17), /* wait on the previous CPU: enqueue on its per-CPU DSQ */
+	LAVD_FLAG_INTERACTIVE_HELPER	= (0x1 << 18), /* woken by >= 35 Hz interactive UI/Render thread */
 };
 
 #define LAVD_MASK_MIGRATION		(LAVD_FLAG_MIGRATION_AGGRESSIVE)
@@ -470,6 +477,7 @@ struct cpu_ctx {
 	u64		cached_task;		/* (struct task_struct *) as u64 */
 	u64		cached_taskc_raw;	/* (task_ctx __arena *) as u64 */
 	u32		cached_pid;
+	volatile u8	is_interactive;		/* running task has interactive QoS */
 	volatile u8	cpuperf_drop_pending;	/* floor drop deferred by rate limit */
 
 	/* --- cacheline 2 boundary (128 bytes): per-interval results --- */
@@ -602,6 +610,11 @@ extern const volatile u16	cpu_capacity[LAVD_CPU_ID_MAX];
 extern const volatile u8	cpu_big[LAVD_CPU_ID_MAX];
 extern const volatile u8	cpu_turbo[LAVD_CPU_ID_MAX];
 
+static __always_inline bool is_big_cpu(s32 cpu)
+{
+	return (u32)cpu < LAVD_CPU_ID_MAX && cpu_big[cpu] != 0;
+}
+
 static __always_inline bool is_turbo_cpu(s32 cpu)
 {
 	return (u32)cpu < LAVD_CPU_ID_MAX && cpu_turbo[cpu] != 0;
@@ -676,6 +689,88 @@ s32 init_sys_stat(u64 now);
 int update_sys_stat(void);
 void wake_sys_stat_timer(void);
 
+struct uclamp_se___lavd {
+	unsigned int value: 11;
+	unsigned int bucket_id: 5;
+	unsigned int active: 1;
+	unsigned int user_defined: 1;
+} __attribute__((preserve_access_index));
+
+struct task_struct___lavd_uclamp {
+	struct uclamp_se___lavd uclamp_req[2];
+	struct uclamp_se___lavd uclamp[2];
+} __attribute__((preserve_access_index));
+
+static __always_inline u32 task_uclamp_min(const struct task_struct *p)
+{
+	const struct task_struct___lavd_uclamp *pu = (const void *)p;
+
+	if (bpf_core_field_exists(pu->uclamp))
+		return (u32)BPF_CORE_READ_BITFIELD_PROBED(pu, uclamp[0].value);
+	return 0;
+}
+
+/*
+ * Return true when @p is a user-space interactive QoS thread.
+ *
+ * Effective p->uclamp[0].value is intentionally not used here because cgroup
+ * uclamp inheritance can set effective uclamp_min > 0 on kworkers and
+ * background threads inside a boosted top-app cgroup. Instead, filter out
+ * kernel/worker threads, non-SCHED_NORMAL tasks, and 2-CPU background cpuset
+ * tasks, then match interactive nice priority (nice <= -4, static_prio <= 116)
+ * or an explicit per-thread uclamp_req[UCLAMP_MIN] request (e.g. ADPF).
+ */
+static __always_inline bool is_interactive_qos_task(const struct task_struct *p)
+{
+	const struct task_struct___lavd_uclamp *pu = (const void *)p;
+
+	/* Exclude kernel threads and workqueue/IO workers (e.g. nice -20). */
+	if ((p->flags & (PF_KTHREAD | PF_WQ_WORKER | PF_IO_WORKER)) != 0)
+		return false;
+
+	/* Exclude SCHED_BATCH / SCHED_IDLE utility and background QoS. */
+	if (p->policy != 0)
+		return false;
+
+	/* Exclude tasks confined to 2-CPU background cpusets. */
+	if (p->nr_cpus_allowed <= 2)
+		return false;
+
+	/* Match UI/Render/Animator (-10..-8) and interactive QoS (-4). */
+	if (p->static_prio <= 116)
+		return true;
+
+	/* Match explicit per-thread uclamp_min requests (e.g. ADPF). */
+	if (bpf_core_field_exists(pu->uclamp_req)) {
+		u32 user_def = (u32)BPF_CORE_READ_BITFIELD_PROBED(
+			pu, uclamp_req[0].user_defined);
+		u32 req_min = (u32)BPF_CORE_READ_BITFIELD_PROBED(
+			pu, uclamp_req[0].value);
+
+		if (user_def != 0 && req_min >= p2s(10))
+			return true;
+	}
+
+	return false;
+}
+
+/*
+ * Return true when @p is sustaining an interactive frame loop (>= 35 Hz) or
+ * is an active same-process helper woken by one while the SoC is non-idle.
+ */
+static __always_inline bool is_active_fps_task(const struct task_struct *p,
+					       const task_ctx *taskc,
+					       bool interactive, bool helper)
+{
+	if (interactive && taskc->run_freq >= LAVD_INTERACTIVE_FPS_THRES &&
+	    (taskc->util_est >= p2s(6) ||
+	     sys_stat.avg_util_invr >= LAVD_QUIET_IDLE_UTIL_THRES))
+		return true;
+	if (helper && sys_stat.avg_util_invr >= LAVD_QUIET_IDLE_UTIL_THRES)
+		return true;
+	return false;
+}
+
 extern volatile u64		performance_mode_ns;
 extern volatile u64		balanced_mode_ns;
 extern volatile u64		powersave_mode_ns;
@@ -728,7 +823,7 @@ static __always_inline  bool is_per_cpu_dsq_migratable(void)
 	 * When per_cpu_dsq or warm_cpu_ns is enabled, non-pinned tasks can be
 	 * queued on a per-CPU DSQ and remain eligible for migration.
 	 */
-	return per_cpu_dsq || warm_cpu_ns != 0;
+	return per_cpu_dsq || warm_cpu_ns;
 }
 
 static __always_inline bool use_cpdom_dsq(void)
@@ -770,7 +865,7 @@ can_consume_steady_dsq(struct cpdom_ctx *cpdomc)
 	       scx_bpf_dsq_nr_queued(cpdom_to_dsq(cpdomc->id)) >
 		       scx_bpf_dsq_nr_queued(cpdom_to_turb_dsq(cpdomc->id)) ||
 	       cpdomc->nr_steady_cpus == 0 ||
-	       READ_ONCE(cpdomc->nr_active_cpus) == 0;
+	       !READ_ONCE(cpdomc->nr_active_cpus);
 }
 
 u64 calc_comp_time(u64 task_svc_invr, u64 queued_svc_invr, u64 cap_sum,
