@@ -61,6 +61,7 @@ pub struct ComputeDomainId {
     pub llc_rdx: usize,
     pub llc_kernel_id: usize,
     pub is_big: bool,
+    pub cpu_cap: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -305,6 +306,7 @@ impl CpuOrderCtx {
                 llc_rdx: cpu_id.llc_rdx,
                 llc_kernel_id: cpu_id.llc_kernel_id,
                 is_big: cpu_id.big_core,
+                cpu_cap: cpu_id.cpu_cap,
             };
             let value = cpdom_map.entry(key.clone()).or_insert_with(|| {
                 let val = ComputeDomain {
@@ -439,10 +441,11 @@ impl CpuOrderCtx {
     /// Calculate distance from two compute domains
     fn dist(from: &ComputeDomainId, to: &ComputeDomainId) -> usize {
         let mut d = 0;
-        // core type > numa node > llc
+        // core type > capacity tier > numa node > llc
         if from.is_big != to.is_big {
-            d += 100;
+            d += 1000;
         }
+        d += from.cpu_cap.abs_diff(to.cpu_cap);
         if from.numa_adx != to.numa_adx {
             d += 10;
         } else {
@@ -791,7 +794,10 @@ impl<'a> EnergyModelOptimizer<'a> {
     ///             pd:id: 2 -- cpu_vid: 1
     ///             pd:id: 3 -- cpu_vid: 0
     fn gen_perf_pds_table(&'a self) {
-        let utils = vec![0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0];
+        // Start at 1.5% util so 3-cluster mobile SoCs anchor the idle/low-load
+        // PCO tier on the most efficient LITTLE domain instead of wider MID
+        // clusters that win tie-breakers at 5% util. Keep <= LAVD_PCO_STATE_MAX.
+        let utils = vec![0.015, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.65, 0.8, 0.9, 1.0];
 
         // Find the best performance domains for each system utilization target.
         for &util in utils.iter() {
