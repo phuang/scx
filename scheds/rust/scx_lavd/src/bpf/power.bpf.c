@@ -973,14 +973,20 @@ int calc_cpuperf_target(struct cpu_ctx *cpuc)
 						  cpuc->cur_steal_util_invr));
 		if (max_util_wall >= LAVD_CPU_UTIL_MAX_FOR_CPUPERF) {
 			/*
-			 * On wide-OPP clusters, 85% wall busy at Fmin is only a
-			 * small fraction of peak capacity. Step up progressively
-			 * (+25% + cap/16) rather than jumping straight to Fmax.
+			 * On wide-OPP mobile clusters (e.g. 394–3379 MHz),
+			 * 85% wall busy at Fmin is only ~11% capacity. Step up
+			 * progressively (+25% + cap/16) rather than jumping
+			 * straight to Fmax, and keep powersave LITTLE cores
+			 * below their quadratic voltage wall (~55% of LIT max).
 			 */
 			u32 boosted = max_util_invr + (max_util_invr >> 2) +
 				      (cap >> 4);
+			u32 max_cap = cap;
 
-			cpuperf_target = min(boosted, cap);
+			if (have_little_core && !cpuc->big_core &&
+			    power_mode == LAVD_PM_POWERSAVE)
+				max_cap = (cap * p2s(55)) >> LAVD_SHIFT;
+			cpuperf_target = min(boosted, max(max_util_invr, max_cap));
 		} else {
 			cpuperf_target = min(max_util_invr, cap);
 		}
@@ -1058,12 +1064,13 @@ static u64 read_schedutil_rate_limit_ns(s32 cpu)
 	 * name. There is only one, so later checks compare the pointer.
 	 */
 	static struct cpufreq_governor *schedutil_gov;
+	static struct cpufreq_governor *pixel_gov;
 	struct cpufreq_policy *policy;
 	struct update_util_data *hook;
 	struct cpufreq_governor *governor;
 	struct sugov_policy *sg_pol;
 	struct sugov_cpu *sg_cpu;
-	char name[sizeof("schedutil")];
+	char name[16];
 	s64 delay_ns;
 
 	/* Without schedutil, nothing reads the target. */
@@ -1084,9 +1091,8 @@ static u64 read_schedutil_rate_limit_ns(s32 cpu)
 	}
 
 	/*
-	 * Whether schedutil governs the CPU is read from the policy, by
-	 * governor name, the same name sysfs shows. A driver that sets the
-	 * policy itself has no governor.
+	 * Whether schedutil or Pixel's sched_pixel governs the CPU is read
+	 * from the policy by governor name.
 	 */
 	policy = cpu_cpufreq_policy(cpu);
 	if (!policy) {
@@ -1096,11 +1102,18 @@ static u64 read_schedutil_rate_limit_ns(s32 cpu)
 	if (!governor) {
 		return 0;
 	}
+	if (governor == READ_ONCE(pixel_gov)) {
+		return 1000ULL * NSEC_PER_USEC;
+	}
 	if (governor != READ_ONCE(schedutil_gov)) {
-		if (bpf_core_read_str(name, sizeof(name), &governor->name) < 0 ||
-		    bpf_strncmp(name, sizeof(name), "schedutil")) {
+		if (bpf_core_read_str(name, sizeof(name), &governor->name) < 0)
 			return 0;
+		if (!bpf_strncmp(name, sizeof("sched_pixel"), "sched_pixel")) {
+			WRITE_ONCE(pixel_gov, governor);
+			return 1000ULL * NSEC_PER_USEC;
 		}
+		if (bpf_strncmp(name, sizeof("schedutil"), "schedutil"))
+			return 0;
 		WRITE_ONCE(schedutil_gov, governor);
 	}
 

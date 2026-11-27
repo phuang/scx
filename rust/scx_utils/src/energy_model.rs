@@ -77,23 +77,26 @@ pub struct EnergyModel {
 
 impl EnergyModel {
     pub fn has_energy_model() -> bool {
-        get_pd_paths().is_ok()
+        get_pd_paths().is_ok() || has_pixel_em()
     }
 
     /// Build a complete EnergyModel
     pub fn new() -> Result<EnergyModel> {
-        let mut perf_doms = BTreeMap::new();
-        let pd_paths = match get_pd_paths() {
-            Ok(pd_paths) => pd_paths,
-            Err(_) => {
-                bail!("Fail to locate the energy model directory");
+        let perf_doms = match get_pd_paths() {
+            Ok(pd_paths) => {
+                let mut map = BTreeMap::new();
+                for (pd_id, pd_path) in pd_paths {
+                    let pd = PerfDomain::new(pd_id, pd_path)?;
+                    map.insert(pd.id, pd);
+                }
+                map
             }
+            Err(em_err) => load_pixel_em_perf_doms().map_err(|pixel_err| {
+                anyhow::anyhow!(
+                    "Fail to locate energy model directory ({em_err}) or Pixel EM profile ({pixel_err})"
+                )
+            })?,
         };
-
-        for (pd_id, pd_path) in pd_paths {
-            let pd = PerfDomain::new(pd_id, pd_path)?;
-            perf_doms.insert(pd.id, pd);
-        }
         let perf_doms = Self::restrict_to_online(perf_doms, &cpus_online()?);
         let eq_perf_doms = Self::group_perf_doms(&perf_doms);
 
@@ -334,6 +337,135 @@ fn get_em_root() -> Result<String> {
     }
 }
 
+/// Resolve the active Pixel Energy Model profile path under `/sys/kernel/pixel_em`.
+fn get_pixel_em_profile_path() -> Result<String> {
+    let base = format!("{}/sys/kernel/pixel_em", *ROOT_PREFIX);
+    let active = std::fs::read_to_string(format!("{base}/active_profile"))?;
+    let profile_name = active.trim();
+    if profile_name.is_empty() {
+        bail!("Empty active Pixel EM profile name");
+    }
+    let profile_path = format!("{base}/profiles/{profile_name}");
+    if !Path::new(&profile_path).is_file() {
+        bail!("Pixel EM profile file not found: {profile_path}");
+    }
+    Ok(profile_path)
+}
+
+fn has_pixel_em() -> bool {
+    get_pixel_em_profile_path().is_ok()
+}
+
+/// Parse a Pixel EM profile file (`cpu<N> { freq perf power cost inefficient ... }`).
+///
+/// Returns `(leader_cpu_id, perf_table)` entries sorted by ascending `leader_cpu_id`.
+fn parse_pixel_em_profile(content: &str) -> Result<Vec<(usize, BTreeMap<usize, Arc<PerfState>>)>> {
+    let mut domains: Vec<(usize, BTreeMap<usize, Arc<PerfState>>)> = Vec::new();
+    let mut cur_cpu: Option<usize> = None;
+    let mut cur_table: BTreeMap<usize, Arc<PerfState>> = BTreeMap::new();
+
+    let flush_domain = |domains: &mut Vec<(usize, BTreeMap<usize, Arc<PerfState>>)>,
+                        cur_cpu: &mut Option<usize>,
+                        cur_table: &mut BTreeMap<usize, Arc<PerfState>>| {
+        if let Some(cpu_id) = cur_cpu.take()
+            && !cur_table.is_empty()
+        {
+            domains.push((cpu_id, std::mem::take(cur_table)));
+        }
+    };
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("cpu")
+            && line.ends_with('{')
+        {
+            flush_domain(&mut domains, &mut cur_cpu, &mut cur_table);
+            let cpu_str = rest.trim_end_matches('{').trim();
+            cur_cpu = Some(cpu_str.parse::<usize>()?);
+            cur_table.clear();
+            continue;
+        }
+        if line == "}" {
+            flush_domain(&mut domains, &mut cur_cpu, &mut cur_table);
+            continue;
+        }
+        if cur_cpu.is_some() {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() < 5 {
+                continue;
+            }
+            let ps = PerfState {
+                frequency: cols[0].parse()?,
+                performance: cols[1].parse()?,
+                power: cols[2].parse()?,
+                cost: cols[3].parse()?,
+                inefficient: cols[4].parse()?,
+            };
+            cur_table.insert(ps.performance, Arc::new(ps));
+        }
+    }
+    flush_domain(&mut domains, &mut cur_cpu, &mut cur_table);
+    if domains.is_empty() {
+        bail!("No performance domains parsed from Pixel EM profile");
+    }
+    domains.sort_by_key(|(cpu_id, _)| *cpu_id);
+    Ok(domains)
+}
+
+/// Resolve the CPU span of a Pixel EM domain from cpufreq `related_cpus`.
+fn read_pixel_em_cpu_span(leader_cpu: usize) -> Cpumask {
+    let paths = [
+        format!(
+            "{}/sys/devices/system/cpu/cpu{leader_cpu}/cpufreq/related_cpus",
+            *ROOT_PREFIX
+        ),
+        format!(
+            "{}/sys/devices/system/cpu/cpufreq/policy{leader_cpu}/related_cpus",
+            *ROOT_PREFIX
+        ),
+    ];
+    for path in &paths {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            let mut mask = Cpumask::new();
+            for tok in text.split_whitespace() {
+                if let Ok(cpu) = tok.parse::<usize>() {
+                    let _ = mask.set_cpu(cpu);
+                }
+            }
+            if !mask.is_empty() {
+                return mask;
+            }
+        }
+    }
+    let mut mask = Cpumask::new();
+    let _ = mask.set_cpu(leader_cpu);
+    mask
+}
+
+/// Load performance domains from Pixel's `/sys/kernel/pixel_em` sysfs interface.
+fn load_pixel_em_perf_doms() -> Result<BTreeMap<usize, PerfDomain>> {
+    let profile_path = get_pixel_em_profile_path()?;
+    let content = std::fs::read_to_string(&profile_path)?;
+    let parsed = parse_pixel_em_profile(&content)?;
+
+    let mut perf_doms = BTreeMap::new();
+    for (id, (leader_cpu, perf_table)) in parsed.into_iter().enumerate() {
+        let span = read_pixel_em_cpu_span(leader_cpu);
+        perf_doms.insert(
+            id,
+            PerfDomain {
+                id,
+                span,
+                perf_table,
+            },
+        );
+    }
+    Ok(perf_doms)
+}
+
 /// Tests for grouping performance domains into equivalence performance
 /// domains. The performance domains are built directly instead of read from
 /// debugfs, so the topologies of interest can be exercised on any host.
@@ -499,5 +631,34 @@ mod tests {
 
         assert_eq!(perf_doms[&0].span.weight(), 2);
         assert_eq!(perf_doms[&0].perf_total(), 200);
+    }
+
+    #[test]
+    fn test_parse_pixel_em_profile() {
+        let sample = "\
+default
+cpu0 {
+394000 93 43000 462 1
+2649000 627 708000 1129 0
+}
+cpu2 {
+394000 93 50000 537 0
+3379000 800 1447000 1808 0
+}
+cpu6 {
+788000 233 362000 1553 1
+4109000 1024 4896000 4781 0
+}
+";
+        let doms = parse_pixel_em_profile(sample).unwrap();
+        assert_eq!(doms.len(), 3);
+        assert_eq!(doms[0].0, 0);
+        assert_eq!(doms[0].1[&93].power, 43000);
+        assert_eq!(doms[0].1[&93].inefficient, 1);
+        assert_eq!(doms[0].1[&627].frequency, 2649000);
+        assert_eq!(doms[1].0, 2);
+        assert_eq!(doms[1].1[&800].cost, 1808);
+        assert_eq!(doms[2].0, 6);
+        assert_eq!(doms[2].1[&1024].power, 4896000);
     }
 }

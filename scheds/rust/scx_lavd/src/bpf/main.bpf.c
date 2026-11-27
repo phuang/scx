@@ -998,6 +998,13 @@ calc_task_invr_demand(const struct task_struct *p, task_ctx *taskc,
 		     taskc->run_freq < LAVD_INTERACTIVE_FPS_THRES) &&
 		    task_uclamp_min(p) == 0)
 			return 0;
+
+		if (!is_effectively_pinned(taskc) && p->nr_cpus_allowed <= 2) {
+			u32 bg_cap = (cap * p2s(45)) >> LAVD_SHIFT;
+
+			if (util > bg_cap)
+				util = bg_cap;
+		}
 	}
 	return min(util, cap);
 }
@@ -1993,6 +2000,41 @@ u32 calc_cpuperf_boost(const struct task_struct *p, task_ctx *taskc,
 	return boost >> 2;
 }
 
+/*
+ * taskc->util_est only updates when a task sleeps, so a sudden heavy UI/Render
+ * frame (e.g. RecyclerView bind >= 2.0 ms) would otherwise stay at pre-burst
+ * OPP. Step MID up to its burst band ONLY on long frames (>= 2.0 ms UIThread
+ * or >= 2.5 ms active RenderThread), leaving light frames untouched.
+ */
+static __always_inline
+u32 calc_in_flight_burst_floor(const struct task_struct *p, task_ctx *taskc,
+			       struct cpu_ctx *cpuc, u32 cap)
+{
+	u64 run_wall = READ_ONCE(taskc->acc_runtime_wall);
+
+	if (!cpuc->big_core || run_wall < 2000000ULL)
+		return 0;
+	if (is_turbo_cpu(cpuc->cpu_id))
+		return 0;
+	if (task_uclamp_min(p) >= LAVD_UCLAMP_LAUNCH_THRES)
+		return 0;
+	if (!is_interactive_qos_task(p))
+		return 0;
+
+	if (p->pid == p->tgid) {
+		if (run_wall >= 4500000ULL)
+			return (cap * p2s(78)) >> LAVD_SHIFT;
+		return (cap * p2s(60)) >> LAVD_SHIFT;
+	}
+	if (taskc->run_freq >= LAVD_INTERACTIVE_FPS_THRES &&
+	    taskc->util_est >= p2s(10) && run_wall >= 2500000ULL) {
+		if (run_wall >= 5000000ULL)
+			return (cap * p2s(72)) >> LAVD_SHIFT;
+		return (cap * p2s(55)) >> LAVD_SHIFT;
+	}
+	return 0;
+}
+
 void BPF_STRUCT_OPS(lavd_running, struct task_struct *p)
 {
 	struct cpu_ctx *cpuc;
@@ -2065,6 +2107,29 @@ void BPF_STRUCT_OPS(lavd_running, struct task_struct *p)
 
 		util = calc_task_invr_demand(p, taskc, cpuc);
 		floor = min(util + calc_cpuperf_boost(p, taskc, cpuc, util), cap);
+		/*
+		 * sched_pixel skips its 1.25x PELT DVFS headroom when SCX
+		 * manages all fair tasks. Supply equivalent running headroom
+		 * (+25% Render / +37.5% main UI) only while active periodic
+		 * UI/Render threads run on MID/BIG; idle entry immediately
+		 * releases rq->scx.cpuperf_target to 0 via LAVD_CPUPERF_IDLE.
+		 */
+		if (cpuc->big_core && !is_turbo_cpu(cpuc->cpu_id) &&
+		    is_interactive_qos_task(p) &&
+		    taskc->run_freq >= LAVD_INTERACTIVE_FPS_THRES &&
+		    taskc->util_est >= p2s(8)) {
+			u32 base = max(READ_ONCE(cpuc->cpuperf_target), floor);
+			u32 boosted = base + (base >> 2);
+			u32 min_opp = (cap * (p->pid == p->tgid ?
+					      p2s(28) : p2s(24))) >> LAVD_SHIFT;
+
+			if (p->pid == p->tgid)
+				boosted += base >> 3;
+			if (boosted < min_opp)
+				boosted = min_opp;
+			floor = min(boosted, cap);
+		}
+		floor = max(floor, calc_in_flight_burst_floor(p, taskc, cpuc, cap));
 		WRITE_ONCE(cpuc->cpuperf_floor, floor);
 	}
 	WRITE_ONCE(cpuc->cpuperf_floor_pinned,
@@ -2117,6 +2182,15 @@ void BPF_STRUCT_OPS(lavd_tick, struct task_struct *p)
 	send_cpuperf_target(cpuc, now, LAVD_CPUPERF_REFRESH);
 
 	account_task_runtime(p, taskc, cpuc, now, true);
+	{
+		u32 cap = scx_bpf_cpuperf_cap(cpuc->cpu_id);
+		u32 burst_floor = calc_in_flight_burst_floor(p, taskc, cpuc, cap);
+
+		if (burst_floor > READ_ONCE(cpuc->cpuperf_floor)) {
+			WRITE_ONCE(cpuc->cpuperf_floor, burst_floor);
+			send_cpuperf_target(cpuc, now, LAVD_CPUPERF_RISE);
+		}
+	}
 
 	/*
 	 * Under the CPU bandwidth control with cpu.max, check if the cgroup
