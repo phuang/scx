@@ -2043,11 +2043,16 @@ void BPF_STRUCT_OPS(lavd_stopping, struct task_struct *p, bool runnable)
 	update_stat_for_stopping(p, taskc, cpuc);
 
 	/* @p's demand no longer holds up its CPU's target. */
-	if (READ_ONCE(cpuc->cpuperf_floor)) {
-		WRITE_ONCE(cpuc->cpuperf_floor, 0);
-	}
-	if (READ_ONCE(cpuc->cpuperf_floor_pinned)) {
-		WRITE_ONCE(cpuc->cpuperf_floor_pinned, 0);
+	{
+		u32 old_floor = READ_ONCE(cpuc->cpuperf_floor);
+
+		if (old_floor != 0)
+			WRITE_ONCE(cpuc->cpuperf_floor, 0);
+		if (READ_ONCE(cpuc->cpuperf_floor_pinned) != 0)
+			WRITE_ONCE(cpuc->cpuperf_floor_pinned, 0);
+		if (old_floor > READ_ONCE(cpuc->cpuperf_target))
+			send_cpuperf_target(cpuc, scx_bpf_now(),
+					    LAVD_CPUPERF_DROP);
 	}
 }
 
@@ -2285,10 +2290,23 @@ void BPF_STRUCT_OPS(lavd_update_idle, s32 cpu, bool idle)
 
 			/*
 			 * Enqueues that saw the hint off did not kick;
-			 * re-kick if work is queued.
+			 * re-kick if work is queued. Otherwise, on non-turbo
+			 * domains release our cpuperf vote on idle entry:
+			 * always on LITTLE in powersave, and on shared big
+			 * domains only while a sibling core is busy (avoiding
+			 * governor rate-limit lockouts during all-idle gaps).
 			 */
-			if (queued_on_cpu(cpuc))
+			if (queued_on_cpu(cpuc)) {
 				scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
+			} else if (!is_turbo_cpu(cpu) &&
+				   power_mode != LAVD_PM_PERFORMANCE &&
+				   READ_ONCE(cpuc->cpuperf_cur) != 0 &&
+				   ((!cpuc->big_core &&
+				     power_mode == LAVD_PM_POWERSAVE) ||
+				    cpdom_has_busy_cpu(cpuc->cpdom_id))) {
+				send_cpuperf_target(cpuc, now,
+						    LAVD_CPUPERF_IDLE);
+			}
 		}
 	}
 	/*

@@ -1137,9 +1137,10 @@ int update_cpufreq_rate_limit(struct cpu_ctx *cpuc)
 	new = read_schedutil_rate_limit_ns(cpu);
 	WRITE_ONCE(cpufreq_rate_limit_ns[cpu], new);
 
-	if (!old && new) {
+	if (old == 0 && new != 0) {
 		calc_cpuperf_target(cpuc);
 		WRITE_ONCE(cpuc->cpuperf_cur, LAVD_CPUPERF_UNSET);
+		WRITE_ONCE(cpuc->cpuperf_drop_pending, 0);
 	}
 	return 0;
 }
@@ -1205,13 +1206,36 @@ static __always_inline u64 get_cpufreq_rate_limit_ns(struct cpu_ctx *cpuc)
  * decides when to send:
  *
  * - LAVD_CPUPERF_RISE (ops.running(), or ops.enqueue() of a pinned task):
- *   only a rise. A drop waits for the next refresh, and an RT/DL task leaving
- *   the CPU forces no send, since its dequeue already updates schedutil.
+ *   commit rises immediately, and flush lower/deferred targets once past
+ *   the governor rate limit.
+ * - LAVD_CPUPERF_DROP (ops.stopping()): clear a transient running floor
+ *   immediately so sibling CPUs in a shared clock domain see the drop.
+ * - LAVD_CPUPERF_IDLE (ops.update_idle()): release an idle CPU's target to
+ *   0 so idle siblings never pin a shared cluster clock high.
  * - LAVD_CPUPERF_REFRESH (ops.tick()): once per rate limit, changed or not,
  *   to retry dropped sends and track the RT/DL/IRQ load schedutil adds.
  * - LAVD_CPUPERF_DECAY (sys_stat timer): an idle CPU's drop, since an idle
  *   CPU runs neither op.
  */
+__hidden
+bool cpdom_has_busy_cpu(u64 cpdom_id)
+{
+	struct bpf_cpumask *cpd_mask, *i_mask;
+	bool has_busy = false;
+
+	if (cpdom_id >= LAVD_CPDOM_MAX_NR)
+		return false;
+
+	bpf_rcu_read_lock();
+	cpd_mask = MEMBER_VPTR(cpdom_cpumask, [cpdom_id]);
+	i_mask = MEMBER_VPTR(cpdom_idle_cpumask, [cpdom_id]);
+	if (cpd_mask && i_mask)
+		has_busy = !bpf_cpumask_equal(cast_mask(cpd_mask),
+					      cast_mask(i_mask));
+	bpf_rcu_read_unlock();
+	return has_busy;
+}
+
 __hidden
 int send_cpuperf_target(struct cpu_ctx *cpuc, u64 now, u32 mode)
 {
@@ -1219,9 +1243,9 @@ int send_cpuperf_target(struct cpu_ctx *cpuc, u64 now, u32 mode)
 	u32 cap = scx_bpf_cpuperf_cap(cpuc->cpu_id);
 	u32 step = (cap >> LAVD_CPUPERF_UP_SHIFT) ? : 1;
 	u32 demand, target, cur, nr, sum, own;
-	bool send;
+	bool send, rate_ok, drop_pending;
 
-	if (!rate_limit) {
+	if (rate_limit == 0) {
 		return 0;
 	}
 
@@ -1233,29 +1257,66 @@ int send_cpuperf_target(struct cpu_ctx *cpuc, u64 now, u32 mode)
 	nr = READ_ONCE(cpuc->nr_pinned_tasks);
 	sum = READ_ONCE(cpuc->cpuperf_pinned);
 	own = READ_ONCE(cpuc->cpuperf_floor_pinned);
-	if (own && nr) {
+	if (own != 0 && nr != 0) {
 		sum -= min(sum, own);
 		nr--;
 	}
-	if (nr) {
+	if (nr != 0) {
 		demand += sum / nr;
 	}
 
 	target = max(READ_ONCE(cpuc->cpuperf_target),
 		     min(round_up(demand, step), cap));
 	cur = READ_ONCE(cpuc->cpuperf_cur);
+	rate_ok = time_delta(now, READ_ONCE(cpuc->cpuperf_commit_clk)) >=
+		  rate_limit;
+	drop_pending = READ_ONCE(cpuc->cpuperf_drop_pending) != 0;
 
 	switch (mode) {
 	case LAVD_CPUPERF_RISE:
-		send = (cur == LAVD_CPUPERF_UNSET) || (target > cur);
+		/*
+		 * Commit rises immediately; also commit a lower target or
+		 * deferred floor drop once past the governor rate limit so
+		 * non-burst tasks do not inherit a stale OPP until tick.
+		 */
+		send = (cur == LAVD_CPUPERF_UNSET) || (target > cur) ||
+		       (rate_ok && ((target < cur) || drop_pending));
+		break;
+	case LAVD_CPUPERF_DROP:
+		/*
+		 * Always clear a stale kernel rq->scx.cpuperf_target when a
+		 * transient floor ends so sibling CPUs in a shared clock
+		 * domain read the true lowered target immediately.
+		 */
+		send = (cur == LAVD_CPUPERF_UNSET) || (target < cur);
+		break;
+	case LAVD_CPUPERF_IDLE:
+		/*
+		 * Release rq->scx.cpuperf_target to 0 upon entering idle so
+		 * idle sibling cores never pin a shared-clock cluster high.
+		 * On LITTLE, obey rate_limit so rapid <1 ms wakeups never
+		 * thrash the clock rail. On big/mid cores (called only when
+		 * a sibling is busy), clear rq->scx.cpuperf_target immediately
+		 * so short frames do not pin sibling cores high.
+		 */
+		if (!cpuc->big_core && !rate_ok) {
+			if (cur != 0)
+				WRITE_ONCE(cpuc->cpuperf_drop_pending, 1);
+			return 0;
+		}
+		target = 0;
+		send = (cur == LAVD_CPUPERF_UNSET) || (cur != 0);
 		break;
 	case LAVD_CPUPERF_REFRESH:
-		send = time_delta(now, READ_ONCE(cpuc->cpuperf_commit_clk)) >=
-		       rate_limit;
+		send = rate_ok;
 		break;
 	case LAVD_CPUPERF_DECAY:
-		send = cpuc->is_online && READ_ONCE(cpuc->idle_start_clk) &&
-		       ((cur == LAVD_CPUPERF_UNSET) || (target < cur));
+		if (!is_turbo_cpu(cpuc->cpu_id) && !queued_on_cpu(cpuc))
+			target = 0;
+		send = cpuc->is_online &&
+		       READ_ONCE(cpuc->idle_start_clk) != 0 &&
+		       ((cur == LAVD_CPUPERF_UNSET) || (target < cur) ||
+			drop_pending);
 		break;
 	default:
 		send = false;
@@ -1265,7 +1326,17 @@ int send_cpuperf_target(struct cpu_ctx *cpuc, u64 now, u32 mode)
 	if (send) {
 		scx_bpf_cpuperf_set(cpuc->cpu_id, target);
 		WRITE_ONCE(cpuc->cpuperf_cur, target);
-		WRITE_ONCE(cpuc->cpuperf_commit_clk, now);
+		if (!rate_ok) {
+			/*
+			 * Governor may rate-limit this OPP change (up or
+			 * down); keep commit_clk unchanged and mark pending
+			 * so the next call past rate_limit flushes it.
+			 */
+			WRITE_ONCE(cpuc->cpuperf_drop_pending, 1);
+		} else {
+			WRITE_ONCE(cpuc->cpuperf_drop_pending, 0);
+			WRITE_ONCE(cpuc->cpuperf_commit_clk, now);
+		}
 	}
 	return 0;
 }
