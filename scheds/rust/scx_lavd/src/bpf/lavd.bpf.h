@@ -469,6 +469,7 @@ struct cpu_ctx {
 	u64		cached_task;		/* (struct task_struct *) as u64 */
 	u64		cached_taskc_raw;	/* (task_ctx __arena *) as u64 */
 	u32		cached_pid;
+	volatile u8	cpuperf_drop_pending;	/* floor drop deferred by rate limit */
 
 	/* --- cacheline 2 boundary (128 bytes): per-interval results --- */
 	/*
@@ -599,6 +600,11 @@ extern volatile u64		nr_cpus_onln;	/* current number of online CPUs */
 extern const volatile u16	cpu_capacity[LAVD_CPU_ID_MAX];
 extern const volatile u8	cpu_big[LAVD_CPU_ID_MAX];
 extern const volatile u8	cpu_turbo[LAVD_CPU_ID_MAX];
+
+static __always_inline bool is_turbo_cpu(s32 cpu)
+{
+	return (u32)cpu < LAVD_CPU_ID_MAX && cpu_turbo[cpu] != 0;
+}
 
 /* Logging helpers. */
 
@@ -898,7 +904,9 @@ struct dsq_entry {
 
 /* When send_cpuperf_target() sends, by caller. */
 enum lavd_cpuperf_send_mode {
-	LAVD_CPUPERF_RISE,	/* a rise, from ops.running()/enqueue() */
+	LAVD_CPUPERF_RISE,	/* rise or post-rate-limit drop, ops.running() */
+	LAVD_CPUPERF_DROP,	/* clear transient floor, ops.stopping() */
+	LAVD_CPUPERF_IDLE,	/* release target on idle entry, update_idle() */
 	LAVD_CPUPERF_REFRESH,	/* once per rate limit, from ops.tick() */
 	LAVD_CPUPERF_DECAY,	/* an idle CPU's drop, from sys_stat */
 };

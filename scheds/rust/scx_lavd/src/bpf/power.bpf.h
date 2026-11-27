@@ -13,6 +13,7 @@ bool is_perf_cri(task_ctx *taskc);
 extern bool			have_little_core;
 extern bool			have_turbo_core;
 extern const volatile bool	is_smt_active;
+extern volatile int		power_mode;
 
 extern u64			total_max_capacity;
 extern u64			one_little_max_capacity;
@@ -27,6 +28,7 @@ int update_cpufreq_rate_limit(struct cpu_ctx *cpuc);
 int update_next_cpufreq_rate_limit(void);
 int warn_cpufreq_rate_limit_err(void);
 int send_cpuperf_target(struct cpu_ctx *cpuc, u64 now, u32 mode);
+bool cpdom_has_busy_cpu(u64 cpdom_id);
 
 const volatile u16 *get_cpu_order(void);
 void update_effective_capacity(struct cpu_ctx *cpuc);
