@@ -577,17 +577,28 @@ static void collect_sys_stat(void)
 
 		/*
 		 * Repair idle hints: a busy CPU loses its bit (bypass mode
-		 * skips ops.update_idle()); an idle CPU without one is kicked
-		 * and re-marks itself in ops.dispatch() if it really repicks
-		 * idle, so a CPU whose claim is in flight is not re-advertised.
-		 * A force-idled CPU (core scheduling) keeps work in its local
-		 * DSQ and never reaches ops.dispatch(); leave it alone.
+		 * skips ops.update_idle()); an active/overflow idle CPU without
+		 * one is kicked and re-marks itself in ops.dispatch(). Leave
+		 * force-idled CPUs (core scheduling, work in local DSQ) and
+		 * compacted-off CPUs alone so deep cluster sleep is preserved.
 		 */
-		if (!cpuc->is_online || !is_cpu_idle_now(cpu))
+		if (!cpuc->is_online || !is_cpu_idle_now(cpu)) {
 			clear_cpu_idle_state(cpuc, cpu);
-		else if (!is_cpu_hinted_idle(cpuc) &&
-			 !scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL_ON | cpu))
-			scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
+		} else if (!is_cpu_hinted_idle(cpuc) &&
+			   scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL_ON | cpu) == 0) {
+			struct bpf_cpumask *active = active_cpumask;
+			struct bpf_cpumask *ovrflw = ovrflw_cpumask;
+			bool in_pool = no_core_compaction;
+
+			if (!in_pool && active &&
+			    bpf_cpumask_test_cpu(cpu, cast_mask(active)))
+				in_pool = true;
+			if (!in_pool && ovrflw &&
+			    bpf_cpumask_test_cpu(cpu, cast_mask(ovrflw)))
+				in_pool = true;
+			if (in_pool)
+				scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
+		}
 		bpf_rcu_read_unlock();
 
 		/*

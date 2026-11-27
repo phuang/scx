@@ -364,18 +364,53 @@ static int calc_nr_active_cpus(void)
  */
 static void kick_uncovered_cpdom(u64 cpdom_id)
 {
-	struct bpf_cpumask *i_mask;
+	struct bpf_cpumask *i_mask, *cpd_mask;
 	u32 cpu;
+	int i;
 
 	i_mask = MEMBER_VPTR(cpdom_idle_cpumask, [cpdom_id]);
-	if (!i_mask) {
-		return;
+	if (i_mask) {
+		cpu = bpf_cpumask_first(cast_mask(i_mask));
+		if (cpu < nr_cpu_ids) {
+			scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
+			return;
+		}
 	}
 
-	cpu = bpf_cpumask_first(cast_mask(i_mask));
-	if (cpu < nr_cpu_ids) {
-		scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
+	/*
+	 * Fallback when RT preemptions cleared SCX idle hints while leaving a
+	 * CPU in swapper: scan online CPUs of @cpdom_id via rq->curr.
+	 */
+	cpd_mask = MEMBER_VPTR(cpdom_cpumask, [cpdom_id]);
+	if (!cpd_mask)
+		return;
+	bpf_for(i, 0, nr_cpu_ids) {
+		if ((u32)i >= LAVD_CPU_ID_MAX)
+			break;
+		if (bpf_cpumask_test_cpu(i, cast_mask(cpd_mask)) &&
+		    is_cpu_idle_now(i)) {
+			scx_bpf_kick_cpu(i, SCX_KICK_IDLE);
+			return;
+		}
 	}
+}
+
+/*
+ * Return true when @cpu has work queued in its local DSQ, its per-CPU DSQ,
+ * or the DSQs of its compute domain.
+ */
+static __always_inline bool cpu_has_queued_work(struct cpu_ctx *cpuc, s32 cpu)
+{
+	u64 cpdom_id = cpuc->cpdom_id;
+
+	if (scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL_ON | cpu) != 0)
+		return true;
+	if (use_per_cpu_dsq() && scx_bpf_dsq_nr_queued(cpu_to_dsq(cpu)) != 0)
+		return true;
+	if (!use_cpdom_dsq() || cpdom_id >= LAVD_CPDOM_MAX_NR)
+		return false;
+	return scx_bpf_dsq_nr_queued(cpdom_to_dsq(cpdom_id)) != 0 ||
+	       scx_bpf_dsq_nr_queued(cpdom_to_turb_dsq(cpdom_id)) != 0;
 }
 
 __weak
@@ -432,6 +467,8 @@ int do_core_compaction(void)
 		/*
 		 * Assign an online cpu to active and overflow cpumasks
 		 */
+		bool was_on = bpf_cpumask_test_cpu(cpu, cast_mask(active)) ||
+			      bpf_cpumask_test_cpu(cpu, cast_mask(ovrflw));
 		if (i < nr_active) {
 			bpf_cpumask_set_cpu(cpu, active);
 			ovrflw_test_and_clear(ovrflw, cpu);
@@ -464,7 +501,7 @@ int do_core_compaction(void)
 				/* This CPU is in the overflow set. */
 
 				if ((bpf_get_prandom_u32() %
-					    LAVD_CC_CPU_PIN_INTERVAL_DIV)) {
+				     LAVD_CC_CPU_PIN_INTERVAL_DIV) == 0) {
 					/*
 					 * This is the case when a CPU belongs to the
 					 * overflow set even though that CPU was not an
@@ -486,9 +523,11 @@ int do_core_compaction(void)
 		}
 
 		/*
-		 * When the CPU is in either an active or overflow set, kick it.
+		 * Avoid sending redundant IPIs every 10 ms to sleeping CPUs
+		 * that were already active and have no pending work queued.
 		 */
-		scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
+		if (!was_on || cpu_has_queued_work(cpuc, cpu))
+			scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
 
 		/*
 		 * Calculate big capacity ratio if a CPU is on.
