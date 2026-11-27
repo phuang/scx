@@ -697,18 +697,17 @@ static bool can_direct_dispatch(struct cpu_ctx *cpuc, bool is_cpu_idle)
 		return true;
 
 	/*
-	 * Bypass deadline ordering under low utilization, but never
-	 * direct-dispatch into a congested CPU (tasks are already waiting
-	 * across its DSQs, and inserting into the local DSQ would let the
-	 * new task jump ahead of them) nor into a CPU an RT/DL task has
-	 * taken (the task would be stranded in a non-stealable local DSQ
-	 * until the higher class yields). Both walk/peek remote state, so
-	 * evaluate them last, only after the cheap utilization checks pass.
+	 * Bypass deadline ordering under low utilization only when the target
+	 * CPU is physically idle right now (rq->curr == rq->idle). Inserting
+	 * into SCX_DSQ_LOCAL_ON | cpu when @cpuc is busy or inside
+	 * put_prev_task_scx() (before rq->curr switches to swapper, where
+	 * SCX_KICK_IDLE is ignored by kick_one_cpu_if_idle()) strands the task
+	 * in a non-stealable local DSQ while sibling CPUs sit idle.
 	 */
 	return lb_local_dsq_util_wall > 0 &&
 	       cpuc->avg_util_wall < lb_local_dsq_util_wall &&
-	       !is_cpu_congested(cpuc) &&
-	       !is_rt_or_dl_task_running(cpuc->cpu_id);
+	       is_cpu_idle_now(cpuc->cpu_id) &&
+	       !is_cpu_congested(cpuc);
 }
 
 /*
@@ -1131,11 +1130,27 @@ void BPF_STRUCT_OPS(lavd_enqueue, struct task_struct *p, u64 enq_flags)
 	 * When pinned_slice_ns is enabled, pinned tasks always use per-CPU DSQ
 	 * to enable vtime comparison across DSQs during dispatch.
 	 */
-	if (can_direct_dispatch(cpuc, is_idle)) {
+	/*
+	 * Only direct-dispatch into SCX_DSQ_LOCAL_ON | cpu when @cpu is the
+	 * task's own rq (cpu == task_cpu). A cross-CPU SCX_DSQ_LOCAL_ON in
+	 * ops.enqueue() (e.g. from put_prev_task_scx()) stages @p onto
+	 * src_rq->scx.ddsp_deferred_locals via schedule_deferred(), which can
+	 * strand @p on the sleeping source CPU for 10-80+ ms until another
+	 * wakeup flushes that rq. Route cross-CPU enqueues through the target
+	 * domain DSQ so @p is published synchronously before kicking @cpu.
+	 */
+	if (cpu == task_cpu && can_direct_dispatch(cpuc, is_idle)) {
 		reset_task_flag(taskc, LAVD_FLAG_WARM_CPU);
 		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | cpu, p->scx.slice,
 				   enq_flags);
 		account_queued_load_pcpu(taskc, get_primary_cpu(cpu));
+		account_queued_load(taskc, cpuc->cpdom_id);
+		/*
+		 * Local dispatch_enqueue() already calls resched_curr(rq) when
+		 * @cpu is idle (guaranteed under rq->lock), avoiding a wasted
+		 * scx_bpf_kick_cpu() IPI.
+		 */
+		return;
 	} else if (test_task_flag(taskc, LAVD_FLAG_WARM_CPU)) {
 		/*
 		 * Only queue on per core DSQ to ensure task doesn't
@@ -1156,12 +1171,55 @@ void BPF_STRUCT_OPS(lavd_enqueue, struct task_struct *p, u64 enq_flags)
 
 kick_cpu_out:
 	/*
-	 * Kick @cpu if it was claimed idle or is marked idle; a hint
-	 * missed in bypass mode is repaired by the sys_stat resync.
+	 * Kick @cpu when it is physically idle right now. If @cpu is a remote
+	 * CPU that was claimed idle in select_cpu() but got preempted by an RT
+	 * task before enqueue completed, fall through to wake an idle active
+	 * or overflow sibling in @cpuc->cpdom_id instead of dropping the kick
+	 * on the busy RT CPU. On the local CPU inside put_prev_task_scx()
+	 * where rq->curr is still @p while the idle hint is set, use
+	 * SCX_KICK_PREEMPT.
 	 */
-	if (is_idle || is_cpu_hinted_idle(cpuc)) {
+	if (is_cpu_idle_now(cpu)) {
 		scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
 		return;
+	}
+	if ((is_idle || is_cpu_hinted_idle(cpuc)) &&
+	    cpu == bpf_get_smp_processor_id()) {
+		scx_bpf_kick_cpu(cpu, SCX_KICK_PREEMPT);
+		return;
+	}
+
+	if (use_cpdom_dsq()) {
+		struct bpf_cpumask *cpd_mask, *active, *ovrflw;
+		int i;
+
+		bpf_rcu_read_lock();
+		cpd_mask = MEMBER_VPTR(cpdom_cpumask, [cpuc->cpdom_id]);
+		if (cpd_mask) {
+			active = active_cpumask;
+			ovrflw = ovrflw_cpumask;
+			bpf_for(i, 0, nr_cpu_ids) {
+				bool in_active, in_ovrflw;
+
+				if ((u32)i >= LAVD_CPU_ID_MAX)
+					break;
+				if (i == cpu ||
+				    !bpf_cpumask_test_cpu(i, cast_mask(cpd_mask)) ||
+				    !is_cpu_idle_now(i))
+					continue;
+
+				in_active = active &&
+					bpf_cpumask_test_cpu(i, cast_mask(active));
+				in_ovrflw = ovrflw &&
+					bpf_cpumask_test_cpu(i, cast_mask(ovrflw));
+				if (in_active || in_ovrflw) {
+					scx_bpf_kick_cpu(i, SCX_KICK_IDLE);
+					bpf_rcu_read_unlock();
+					return;
+				}
+			}
+		}
+		bpf_rcu_read_unlock();
 	}
 
 	/*
