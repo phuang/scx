@@ -1216,7 +1216,8 @@ __hidden
 int send_cpuperf_target(struct cpu_ctx *cpuc, u64 now, u32 mode)
 {
 	u64 rate_limit = get_cpufreq_rate_limit_ns(cpuc);
-	u32 step = LAVD_SCALE >> LAVD_CPUPERF_UP_SHIFT;
+	u32 cap = scx_bpf_cpuperf_cap(cpuc->cpu_id);
+	u32 step = (cap >> LAVD_CPUPERF_UP_SHIFT) ? : 1;
 	u32 demand, target, cur, nr, sum, own;
 	bool send;
 
@@ -1241,7 +1242,7 @@ int send_cpuperf_target(struct cpu_ctx *cpuc, u64 now, u32 mode)
 	}
 
 	target = max(READ_ONCE(cpuc->cpuperf_target),
-		     min(round_up(demand, step), LAVD_SCALE));
+		     min(round_up(demand, step), cap));
 	cur = READ_ONCE(cpuc->cpuperf_cur);
 
 	switch (mode) {
