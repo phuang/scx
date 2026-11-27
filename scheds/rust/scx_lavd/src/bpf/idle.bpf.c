@@ -594,11 +594,11 @@ bool can_run_on_cpu(struct pick_ctx *ctx, s32 cpu)
 	struct bpf_cpumask *a_mask;
 	struct bpf_cpumask *o_mask;
 
-	if (!ctx->affinitized)
-		return true;
-
-	if (!bpf_cpumask_test_cpu(cpu, ctx->p->cpus_ptr))
+	if (ctx->affinitized && !bpf_cpumask_test_cpu(cpu, ctx->p->cpus_ptr))
 		return false;
+
+	if (no_core_compaction || power_mode == LAVD_PM_PERFORMANCE)
+		return true;
 
 	a_mask = ctx->a_mask;
 	o_mask = ctx->o_mask;
@@ -615,7 +615,8 @@ bool can_run_on_domain(struct pick_ctx *ctx, s64 cpdom)
 	struct cpdom_ctx *cpdc;
 	struct bpf_cpumask *cpd_mask, *a_mask, *o_mask;
 
-	if (!ctx->affinitized)
+	if ((no_core_compaction || power_mode == LAVD_PM_PERFORMANCE) &&
+	    !ctx->affinitized)
 		return true;
 
 	cpd_mask = MEMBER_VPTR(cpdom_cpumask, [cpdom]);
@@ -673,12 +674,37 @@ bool is_sync_wakeup(struct pick_ctx *ctx)
 	return true;
 }
 
+/*
+ * Find an eligible compute domain matching @want_big when @p's previous
+ * and sync-waker CPUs sit in the opposite core tier, so tasks whose
+ * performance criticality changed can migrate across tiers.
+ */
+static s64 find_matching_cpdom(struct pick_ctx *ctx, bool want_big)
+{
+	struct cpdom_ctx *cpdc;
+	u64 id;
+
+	bpf_for(id, 0, nr_cpdoms) {
+		if (id >= LAVD_CPDOM_MAX_NR)
+			break;
+		cpdc = MEMBER_VPTR(cpdom_ctxs, [id]);
+		if (!cpdc || !cpdc->is_valid)
+			continue;
+		if ((cpdc->is_big != 0) != want_big)
+			continue;
+		if (can_run_on_domain(ctx, id))
+			return (s64)id;
+	}
+	return -ENOENT;
+}
+
 static
 s32 find_sticky_cpu_and_cpdom(struct pick_ctx *ctx, s64 *sticky_cpdom)
 {
 	struct cpu_ctx *p0, *p1, *cpuc;
 	struct cpdom_ctx *d0, *d1;
 	struct sticky_ctx sctx;
+	s64 match_cpdom;
 
 	__builtin_memset(&sctx, 0, sizeof(sctx));
 
@@ -723,6 +749,16 @@ s32 find_sticky_cpu_and_cpdom(struct pick_ctx *ctx, s64 *sticky_cpdom)
 			*sticky_cpdom = p0->cpdom_id;
 			return p0->cpu_id; /* prev_cpu */
 		}
+	}
+
+	/*
+	 * Before falling back to a mismatched tier, prefer an active/overflow
+	 * domain matching @ctx->is_task_big.
+	 */
+	match_cpdom = find_matching_cpdom(ctx, ctx->is_task_big);
+	if (match_cpdom >= 0) {
+		*sticky_cpdom = match_cpdom;
+		return -ENOENT;
 	}
 
 	/*
@@ -815,10 +851,15 @@ bool is_sync_waker_idle(struct pick_ctx * ctx, s64 *cpdom_id)
 		return false;
 
 	if (nr_cpdoms > 1) {
-		cpuc_prev = get_cpu_ctx_id(ctx->prev_cpu);
-		if (!cpuc_prev ||
-		    cpuc_prev->cpdom_id != cpuc_waker->cpdom_id)
-			return false;
+		if (*cpdom_id >= 0) {
+			if ((s64)cpuc_waker->cpdom_id != *cpdom_id)
+				return false;
+		} else {
+			cpuc_prev = get_cpu_ctx_id(ctx->prev_cpu);
+			if (!cpuc_prev ||
+			    cpuc_prev->cpdom_id != cpuc_waker->cpdom_id)
+				return false;
+		}
 	}
 
 	*cpdom_id = cpuc_waker->cpdom_id;
@@ -1049,32 +1090,44 @@ s32 pick_idle_cpu(struct pick_ctx *ctx, bool extend_ovrflw, bool *is_idle)
 	/* NOTE: Now task @p is not a per-CPU task. */
 
 	/*
-	 * Warm-CPU preference: Prefer the previous CPU while its cache and TLB
-	 * are still warm. Take it if idle or, if it is busy but predicted to
-	 * free up within the warmth-extended budget.
-	 *
-	 * TODO: on asymmetric CPUs (big/LITTLE), stick to prev_cpu only when its
-	 * core type matches the task type; otherwise fall through to allow a
-	 * cross-cluster migration.
+	 * Classify @p's target core tier before the warm-CPU shortcut so
+	 * asymmetric big.LITTLE tasks only stick to prev_cpu when its core
+	 * type matches the task type.
 	 */
-	if (warm_cpu_ns && ctx->prev_cpu >= 0 &&
+	ctx->is_task_big = is_perf_cri(ctx->taskc);
+
+	/*
+	 * Warm-CPU preference: Prefer the previous CPU while its cache and TLB
+	 * are still warm, provided its core tier matches @ctx->is_task_big on
+	 * asymmetric big.LITTLE systems.
+	 */
+	if (warm_cpu_ns != 0 && ctx->prev_cpu >= 0 &&
 	    bpf_cpumask_test_cpu(ctx->prev_cpu, cast_mask(ctx->active)) &&
 	    bpf_cpumask_test_cpu(ctx->prev_cpu, ctx->p->cpus_ptr) &&
 	    !warm_cpu_turbulent_for(ctx)) {
-		if (claim_idle_cpu(ctx->prev_cpu)) {
-			cpu = ctx->prev_cpu;
-			goto idle_out;
-		}
+		struct cpu_ctx *cpuc_prev = get_cpu_ctx_id(ctx->prev_cpu);
+		bool tier_match = !have_little_core ||
+				  (cpuc_prev != NULL &&
+				   (cpuc_prev->big_core != 0) ==
+				   ctx->is_task_big);
 
-		if (ctx->taskc->lat_cri < sys_stat.thr_lat_cri &&
-		    warm_cpu_wait_ok(ctx->taskc, ctx->prev_cpu, scx_bpf_now())) {
-			cpu = ctx->prev_cpu;
-			/*
-			 * Previous CPU is busy, so wait on the previous CPU's
-			 * Per-core DSQ.
-			 */
-			set_task_flag(ctx->taskc, LAVD_FLAG_WARM_CPU);
-			goto unlock_out;
+		if (tier_match) {
+			if (claim_idle_cpu(ctx->prev_cpu)) {
+				cpu = ctx->prev_cpu;
+				goto idle_out;
+			}
+
+			if (ctx->taskc->lat_cri < sys_stat.thr_lat_cri &&
+			    warm_cpu_wait_ok(ctx->taskc, ctx->prev_cpu,
+					     scx_bpf_now())) {
+				cpu = ctx->prev_cpu;
+				/*
+				 * Previous CPU is busy, so wait on the
+				 * previous CPU's Per-core DSQ.
+				 */
+				set_task_flag(ctx->taskc, LAVD_FLAG_WARM_CPU);
+				goto unlock_out;
+			}
 		}
 	}
 
@@ -1116,7 +1169,6 @@ s32 pick_idle_cpu(struct pick_ctx *ctx, bool extend_ovrflw, bool *is_idle)
 	 * to set an anchor for proximity.
 	 */
 	ctx->sync_waker_cpu = -ENOENT;
-	ctx->is_task_big = is_perf_cri(ctx->taskc);
 	sticky_cpu = find_sticky_cpu_and_cpdom(ctx, &sticky_cpdom);
 
 	/*
