@@ -470,6 +470,7 @@ static s32 find_cpu_for_ovrflw_extend(struct pick_ctx *ctx)
 			continue;
 		if (!have_little_core && topo_cpu_to_llc_id(cpu) != prev_llc)
 			continue;
+		wake_sys_stat_timer();
 		return cpu;
 	}
 	return -ENOENT;

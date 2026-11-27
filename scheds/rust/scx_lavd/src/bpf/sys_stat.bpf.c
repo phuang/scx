@@ -443,7 +443,21 @@ static void collect_sys_stat(void)
 			compute_invr = compute_wall;
 		cpuc->cur_util_invr = (compute_invr << LAVD_SHIFT) /
 					c->duration_wall;
-		cpuc->avg_util_invr = calc_asym_avg(cpuc->avg_util_invr, cpuc->cur_util_invr);
+		/*
+		 * Snap small residual avg_util_invr (< 6.25% of core max) to 0
+		 * when a CPU is completely idle in this interval so
+		 * CPUPERF_DECAY drops frequency to Fmin in one step instead of
+		 * waking sugov kthreads across multiple halving intervals.
+		 */
+		if (cpuc->cur_util_invr == 0) {
+			if (cpuc->avg_util_invr < (cpuc->max_capacity >> 4))
+				cpuc->avg_util_invr = 0;
+			else
+				cpuc->avg_util_invr >>= 1;
+		} else {
+			cpuc->avg_util_invr = calc_asym_avg(cpuc->avg_util_invr,
+							    cpuc->cur_util_invr);
+		}
 
 		/*
 		 * Calculate domain-pinned task utilization. Clamp both
@@ -902,13 +916,47 @@ int update_sys_stat(void)
 	return 0;
 }
 
+static volatile u32 timer_relaxed;
+
+__hidden
+void wake_sys_stat_timer(void)
+{
+	struct update_timer *tmr;
+	u32 key = 0;
+
+	if (READ_ONCE(timer_relaxed) == 0)
+		return;
+	if (!__sync_bool_compare_and_swap(&timer_relaxed, 1U, 0U))
+		return;
+
+	tmr = bpf_map_lookup_elem(&update_timer, &key);
+	if (tmr)
+		bpf_timer_start(&tmr->timer, LAVD_SYS_STAT_INTERVAL_NS, 0);
+}
+
 static int update_timer_cb(void *map, int *key, struct bpf_timer *timer)
 {
+	u64 next_ns = LAVD_SYS_STAT_INTERVAL_NS;
 	int err;
 
 	update_sys_stat();
 
-	err = bpf_timer_start(timer, LAVD_SYS_STAT_INTERVAL_NS, 0);
+	/*
+	 * Relax timer frequency from 100 Hz (10 ms) to 10 Hz (100 ms) during
+	 * quiet powersave idle (< 4% invariant load) so CPUs stay in deep
+	 * C-states. Overflow wakeups snap back via wake_sys_stat_timer().
+	 */
+	if (power_mode == LAVD_PM_POWERSAVE &&
+	    sys_stat.nr_active <= LAVD_QUIET_IDLE_MAX_CPUS &&
+	    ctx.nr_queued_task <= 1 &&
+	    ctx.cur_util_invr < p2s(4)) {
+		next_ns = 100ULL * NSEC_PER_MSEC;
+		WRITE_ONCE(timer_relaxed, 1U);
+	} else {
+		WRITE_ONCE(timer_relaxed, 0U);
+	}
+
+	err = bpf_timer_start(timer, next_ns, 0);
 	if (err)
 		scx_bpf_error("Failed to arm update timer");
 

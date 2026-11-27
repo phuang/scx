@@ -135,6 +135,7 @@ enum consts_internal {
 
 	LAVD_LB_NEAR_DIST		= 1,	/* force stealing scans only the nearest distance */
 	LAVD_FORCE_STEAL_BACKOFF_NS	= 1000000ULL,	/* 1 ms */
+	LAVD_QUIET_IDLE_MAX_CPUS	= 2,	/* active CPUs during quiet idle */
 
 	LAVD_FUTEX_OP_INVALID		= -1,
 };
@@ -673,6 +674,7 @@ extern struct sys_stat		sys_stat;
 
 s32 init_sys_stat(u64 now);
 int update_sys_stat(void);
+void wake_sys_stat_timer(void);
 
 extern volatile u64		performance_mode_ns;
 extern volatile u64		balanced_mode_ns;
