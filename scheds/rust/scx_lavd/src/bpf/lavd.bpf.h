@@ -717,13 +717,10 @@ static __always_inline bool use_per_cpu_dsq(void)
 static __always_inline  bool is_per_cpu_dsq_migratable(void)
 {
 	/*
-	 * When per_cpu-dsq is on, all tasks go to the per-CPU DSQ.
-	 * So a task on a per-CPU DSQ can be migrated to another CPU.
-	 * However, when pinned_slice_ns is on but per_cpu-dsq is not,
-	 * only pinned tasks go to the per-CPU DSQ.
-	 * Hence, tasks in a per-CPU DSQ are not migratable.
+	 * When per_cpu_dsq or warm_cpu_ns is enabled, non-pinned tasks can be
+	 * queued on a per-CPU DSQ and remain eligible for migration.
 	 */
-	return per_cpu_dsq;
+	return per_cpu_dsq || warm_cpu_ns != 0;
 }
 
 static __always_inline bool use_cpdom_dsq(void)
@@ -764,7 +761,8 @@ can_consume_steady_dsq(struct cpdom_ctx *cpdomc)
 	return !turbulent ||
 	       scx_bpf_dsq_nr_queued(cpdom_to_dsq(cpdomc->id)) >
 		       scx_bpf_dsq_nr_queued(cpdom_to_turb_dsq(cpdomc->id)) ||
-	       cpdomc->nr_steady_cpus == 0;
+	       cpdomc->nr_steady_cpus == 0 ||
+	       READ_ONCE(cpdomc->nr_active_cpus) == 0;
 }
 
 u64 calc_comp_time(u64 task_svc_invr, u64 queued_svc_invr, u64 cap_sum,
