@@ -681,6 +681,9 @@ where
         let (ich, och) = ChannelPair::<Req, Res>::bidi();
 
         Self {
+            #[cfg(target_os = "android")]
+            base_path: PathBuf::from("/data/local/tmp/scx"),
+            #[cfg(not(target_os = "android"))]
             base_path: PathBuf::from("/var/run/scx"),
             sched_path: PathBuf::from("root"),
             stats_path: PathBuf::from("stats"),
