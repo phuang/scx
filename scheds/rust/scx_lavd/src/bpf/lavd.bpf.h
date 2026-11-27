@@ -764,7 +764,8 @@ can_consume_steady_dsq(struct cpdom_ctx *cpdomc)
 	return !turbulent ||
 	       scx_bpf_dsq_nr_queued(cpdom_to_dsq(cpdomc->id)) >
 		       scx_bpf_dsq_nr_queued(cpdom_to_turb_dsq(cpdomc->id)) ||
-	       cpdomc->nr_steady_cpus == 0;
+	       cpdomc->nr_steady_cpus == 0 ||
+	       READ_ONCE(cpdomc->nr_active_cpus) == 0;
 }
 
 u64 calc_comp_time(u64 task_svc_invr, u64 queued_svc_invr, u64 cap_sum,

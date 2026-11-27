@@ -131,7 +131,9 @@ classify_cpdom(struct cpdom_ctx *cpdomc, u64 total_load_invr,
 		if (cpdomc->qload_invr == 0)
 			goto reset_role;
 
-		if (cpdomc->load_invr > fair_share_invr)
+		if (cpdomc->nr_active_cpus == 0)
+			stealee_budget_invr = cpdomc->qload_invr;
+		else if (cpdomc->load_invr > fair_share_invr)
 			stealee_budget_invr = (cpdomc->load_invr -
 					       fair_share_invr) / 2;
 
@@ -168,16 +170,23 @@ int plan_x_cpdom_migration(void)
 	int nz_qlen = 0;
 
 	/*
-	 * Calculate load for each active compute domain.
+	 * Calculate load for each active compute domain, and expose queued
+	 * load on compacted-off domains so active domains steal stranded work.
 	 */
 	bpf_for(cpdom_id, 0, nr_cpdoms) {
 		if (cpdom_id >= LAVD_CPDOM_MAX_NR)
 			break;
 
 		cpdomc = MEMBER_VPTR(cpdom_ctxs, [cpdom_id]);
-		if (!cpdomc->nr_active_cpus) {
-			if (cpdomc->cur_util_wall_sum > 0)
+		if (cpdomc->nr_active_cpus == 0) {
+			cpdomc->load_invr = cpdomc->avg_util_invr_sum +
+					    cpdomc->qload_invr;
+			if (cpdomc->qload_invr != 0)
+				nz_qlen++;
+			if (cpdomc->cur_util_wall_sum > 0 ||
+			    cpdomc->qload_invr > 0)
 				overflow_running = true;
+			total_load_invr += cpdomc->load_invr;
 			continue;
 		}
 
@@ -212,7 +221,8 @@ int plan_x_cpdom_migration(void)
 	 * domains is below the low utilization threshold, there is
 	 * no meaningful workload worth rebalancing across domains.
 	 */
-	if (lb_low_util_wall > 0 && max_avg_util_wall < lb_low_util_wall)
+	if (lb_low_util_wall > 0 && !overflow_running &&
+	    max_avg_util_wall < lb_low_util_wall)
 		goto reset_and_skip_lb;
 
 	/*
@@ -432,6 +442,9 @@ u64 __attribute__((noinline)) pick_most_loaded_dsq(struct cpdom_ctx *cpdomc)
 	 */
 	if (use_cpdom_dsq()) {
 		pick_dsq_id = cpdom_to_dsq(cpdomc->id);
+		if (scx_bpf_dsq_nr_queued(pick_dsq_id) == 0 &&
+		    scx_bpf_dsq_nr_queued(cpdom_to_turb_dsq(cpdomc->id)) != 0)
+			pick_dsq_id = cpdom_to_turb_dsq(cpdomc->id);
 		if (no_fast_lb)
 			highest_load = scx_bpf_dsq_nr_queued(pick_dsq_id);
 		else
@@ -480,6 +493,27 @@ u64 __attribute__((noinline)) pick_most_loaded_dsq(struct cpdom_ctx *cpdomc)
 	}
 
 	return pick_dsq_id;
+}
+
+/*
+ * Consume a task from @dsq_id on @cpdomc_pick; if the steady cpdom DSQ holds
+ * only ineligible (e.g. domain-affinitized) tasks, fall back to probing its
+ * turbulent DSQ and update @task_load accordingly.
+ */
+static __always_inline bool
+steal_from_cpdom_dsq(struct cpdom_ctx *cpdomc_pick, u64 dsq_id, u64 *task_load)
+{
+	if (consume_dsq(cpdomc_pick, dsq_id))
+		return true;
+
+	if (use_cpdom_dsq() && dsq_id == cpdom_to_dsq(cpdomc_pick->id) &&
+	    scx_bpf_dsq_nr_queued(cpdom_to_turb_dsq(cpdomc_pick->id)) > 0) {
+		u64 turb_dsq = cpdom_to_turb_dsq(cpdomc_pick->id);
+
+		*task_load = no_fast_lb != 0 ? 0 : dsq_peek_task_load(turb_dsq);
+		return consume_dsq(cpdomc_pick, turb_dsq);
+	}
+	return false;
 }
 
 static bool try_to_steal_task(struct cpdom_ctx *cpdomc)
@@ -564,7 +598,8 @@ static bool try_to_steal_task(struct cpdom_ctx *cpdomc)
 			 * is_stealee/is_stealer flags via the decrement
 			 * helpers.
 			 */
-			if (consume_dsq(cpdomc_pick, dsq_id)) {
+			if (steal_from_cpdom_dsq(cpdomc_pick, dsq_id,
+						 &task_load)) {
 				if (no_fast_lb) {
 					WRITE_ONCE(cpdomc_pick->is_stealee, false);
 					WRITE_ONCE(cpdomc->is_stealer, false);
@@ -672,10 +707,11 @@ static bool force_to_steal_task(struct cpdom_ctx *cpdomc)
 
 			/*
 			 * Force steal is unconditional for work
-			 * conservation. Decrement budgets to keep
-			 * the accounting consistent.
+			 * conservation, falling back to the turbulent cpdom
+			 * DSQ if the steady DSQ holds only ineligible tasks.
 			 */
-			if (consume_dsq(cpdomc_pick, dsq_id)) {
+			if (steal_from_cpdom_dsq(cpdomc_pick, dsq_id,
+						 &task_load)) {
 				if (!no_fast_lb) {
 					decrement_stealee_budget(cpdomc_pick, task_load);
 					decrement_stealer_budget(cpdomc, task_load);

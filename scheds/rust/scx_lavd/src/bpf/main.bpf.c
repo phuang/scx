@@ -1462,7 +1462,6 @@ void BPF_STRUCT_OPS(lavd_dispatch, s32 cpu, struct task_struct *prev)
 	struct bpf_cpumask *active, *ovrflw;
 	task_ctx *taskc_prev = NULL;
 	bool try_consume = false;
-	struct cpdom_ctx *cpdomc;
 	struct cpu_ctx *cpuc;
 	int ret;
 
@@ -1604,23 +1603,24 @@ void BPF_STRUCT_OPS(lavd_dispatch, s32 cpu, struct task_struct *prev)
 	}
 
 	/*
-	 * Only the domain's own CPUs consume its turbulent queue, and other
-	 * domains steal from its steady queue only while one of their CPUs
-	 * dispatches. So when none of this domain's CPUs is in either set,
-	 * tasks queued in it wait for nobody. Extend the overflow set with
-	 * this CPU to drain them.
-	 *
-	 * A single domain needs no check: core compaction keeps the active
-	 * set non-empty, and all of it lies in that domain.
+	 * Check live active_cpumask directly (avoiding the window in
+	 * do_core_compaction() before cpdomc->nr_active_cpus is published):
+	 * whenever no CPU in this domain is active while its DSQs hold queued
+	 * work, extend overflow with @cpu to drain them immediately instead of
+	 * relying on another possibly-sleeping overflow CPU.
 	 */
 	if (!try_consume && nr_cpdoms > 1 &&
-	    (cpdomc = MEMBER_VPTR(cpdom_ctxs, [cpuc->cpdom_id])) &&
-	    !READ_ONCE(cpdomc->nr_active_cpus) &&
-	    !READ_ONCE(cpdomc->nr_overflow_cpus) &&
-	    (scx_bpf_dsq_nr_queued(cpdom_to_dsq(cpuc->cpdom_id)) ||
-	     scx_bpf_dsq_nr_queued(cpdom_to_turb_dsq(cpuc->cpdom_id)))) {
-		ovrflw_test_and_set(ovrflw, cpu);
-		try_consume = true;
+	    (scx_bpf_dsq_nr_queued(cpdom_to_dsq(cpuc->cpdom_id)) != 0 ||
+	     scx_bpf_dsq_nr_queued(cpdom_to_turb_dsq(cpuc->cpdom_id)) != 0)) {
+		struct bpf_cpumask *cpd_mask;
+
+		cpd_mask = MEMBER_VPTR(cpdom_cpumask, [cpuc->cpdom_id]);
+		if (cpd_mask &&
+		    !bpf_cpumask_intersects(cast_mask(active),
+					    cast_mask(cpd_mask))) {
+			ovrflw_test_and_set(ovrflw, cpu);
+			try_consume = true;
+		}
 	}
 
 	bpf_rcu_read_unlock();
