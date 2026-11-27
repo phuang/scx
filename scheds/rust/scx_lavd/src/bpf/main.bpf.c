@@ -937,6 +937,31 @@ out:
 	return cpu_id;
 }
 
+/*
+ * Convert taskc->util_est (wall-clock runnable duty cycle [0, 1024]) into
+ * capacity- and frequency-invariant demand bounded by @cpuc's capacity.
+ */
+static __always_inline u32
+calc_task_invr_demand(task_ctx *taskc, struct cpu_ctx *cpuc)
+{
+	u32 util_wall = READ_ONCE(taskc->util_est);
+	u64 run_wall = READ_ONCE(taskc->avg_runtime_wall);
+	u64 run_invr = READ_ONCE(taskc->avg_runtime_invr);
+	u32 cap = scx_bpf_cpuperf_cap(cpuc->cpu_id);
+	u32 util;
+
+	if (run_wall != 0 && run_invr < run_wall)
+		util = (u32)((u64)util_wall * run_invr / run_wall);
+	else if (run_wall == 0)
+		util = (u32)(((u64)util_wall * (cpuc->max_capacity >> 2)) >>
+			     LAVD_SHIFT);
+	else
+		util = (u32)(((u64)util_wall * cpuc->max_capacity) >>
+			     LAVD_SHIFT);
+
+	return min(util, cap);
+}
+
 void BPF_STRUCT_OPS(lavd_enqueue, struct task_struct *p, u64 enq_flags)
 {
 	struct cpu_ctx *cpuc, *cpuc_cur;
@@ -1113,7 +1138,7 @@ void BPF_STRUCT_OPS(lavd_enqueue, struct task_struct *p, u64 enq_flags)
 	 */
 	if (is_effectively_pinned(taskc) && (taskc->pinned_cpu_id == -ENOENT)) {
 		taskc->pinned_cpu_id = cpu;
-		taskc->pinned_demand = READ_ONCE(taskc->util_est);
+		taskc->pinned_demand = calc_task_invr_demand(taskc, cpuc);
 		__sync_fetch_and_add(&cpuc->nr_pinned_tasks, 1);
 		__sync_fetch_and_add(&cpuc->cpuperf_pinned,
 				     taskc->pinned_demand);
@@ -1251,7 +1276,7 @@ int enqueue_cb(struct task_struct __arg_trusted *p, task_ctx *taskc)
 	 */
 	if (is_effectively_pinned(taskc) && (taskc->pinned_cpu_id == -ENOENT)) {
 		taskc->pinned_cpu_id = cpu;
-		taskc->pinned_demand = READ_ONCE(taskc->util_est);
+		taskc->pinned_demand = calc_task_invr_demand(taskc, cpuc);
 		__sync_fetch_and_add(&cpuc->nr_pinned_tasks, 1);
 		__sync_fetch_and_add(&cpuc->cpuperf_pinned,
 				     taskc->pinned_demand);
@@ -1864,9 +1889,10 @@ void BPF_STRUCT_OPS(lavd_running, struct task_struct *p)
 	 * pinned @p is left out of the pinned average unboosted, so its boost
 	 * applies only while it runs.
 	 */
-	util = READ_ONCE(taskc->util_est);
+	util = calc_task_invr_demand(taskc, cpuc);
 	WRITE_ONCE(cpuc->cpuperf_floor,
-		   min(util + calc_cpuperf_boost(taskc, util), LAVD_SCALE));
+		   min(util + calc_cpuperf_boost(taskc, util),
+		       scx_bpf_cpuperf_cap(cpuc->cpu_id)));
 	WRITE_ONCE(cpuc->cpuperf_floor_pinned,
 		   (taskc->pinned_cpu_id == cpuc->cpu_id) ?
 		   taskc->pinned_demand : 0);
