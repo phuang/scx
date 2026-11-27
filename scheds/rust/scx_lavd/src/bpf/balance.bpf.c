@@ -8,6 +8,7 @@
 #include <bpf_arena_common.bpf.h>
 #include "intf.h"
 #include "lavd.bpf.h"
+#include "power.bpf.h"
 #include "util.bpf.h"
 #include <errno.h>
 #include <stdbool.h>
@@ -653,11 +654,14 @@ static bool force_to_steal_task(struct cpdom_ctx *cpdomc)
 	/*
 	 * Traverse neighbor compute domains in distance order.
 	 *
-	 * Unlike try_to_steal_task(), force stealing has no probabilistic
-	 * break, so scan only the nearest distance. Farther domains are left
-	 * to the load balancer.
+	 * On single-LLC or heterogeneous big.LITTLE/tri-cluster SoCs (where
+	 * sysfs may report per-cluster L2 as nr_llcs > 1 even though all tiers
+	 * share the same NUMA/DSU interconnect), scan all same-NUMA neighbor
+	 * tiers so an active LITTLE cluster never leaves a task stranded in a
+	 * compacted-off BIG/turbo tier's DSQ.
 	 */
-	nr_dist = no_force_steal_limit ? LAVD_CPDOM_MAX_DIST : LAVD_LB_NEAR_DIST;
+	nr_dist = (no_force_steal_limit || nr_llcs <= 1 || have_little_core) ?
+		  LAVD_CPDOM_MAX_DIST : LAVD_LB_NEAR_DIST;
 	for (int i = 0; i < nr_dist; i++) {
 		nr_nbr = min(cpdomc->nr_neighbors[i], LAVD_CPDOM_MAX_NR);
 		if (nr_nbr == 0)
