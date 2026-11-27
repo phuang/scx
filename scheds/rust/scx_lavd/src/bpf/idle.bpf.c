@@ -468,7 +468,7 @@ static s32 find_cpu_for_ovrflw_extend(struct pick_ctx *ctx)
 		/* Skip CPUs already in overflow. */
 		if (bpf_cpumask_test_cpu(cpu, cast_mask(ovrflw)))
 			continue;
-		if (topo_cpu_to_llc_id(cpu) != prev_llc)
+		if (!have_little_core && topo_cpu_to_llc_id(cpu) != prev_llc)
 			continue;
 		return cpu;
 	}
