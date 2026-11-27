@@ -939,13 +939,21 @@ int calc_cpuperf_target(struct cpu_ctx *cpuc)
 						  cpuc->avg_steal_util_wall),
 				    scx_only_util(cpuc->cur_util_wall,
 						  cpuc->cur_steal_util_wall));
+		max_util_invr = max(scx_only_util(cpuc->avg_util_invr,
+						  cpuc->avg_steal_util_invr),
+				    scx_only_util(cpuc->cur_util_invr,
+						  cpuc->cur_steal_util_invr));
 		if (max_util_wall >= LAVD_CPU_UTIL_MAX_FOR_CPUPERF) {
-			cpuperf_target = cap;
+			/*
+			 * On wide-OPP clusters, 85% wall busy at Fmin is only a
+			 * small fraction of peak capacity. Step up progressively
+			 * (+25% + cap/16) rather than jumping straight to Fmax.
+			 */
+			u32 boosted = max_util_invr + (max_util_invr >> 2) +
+				      (cap >> 4);
+
+			cpuperf_target = min(boosted, cap);
 		} else {
-			max_util_invr = max(scx_only_util(cpuc->avg_util_invr,
-							  cpuc->avg_steal_util_invr),
-					    scx_only_util(cpuc->cur_util_invr,
-							  cpuc->cur_steal_util_invr));
 			cpuperf_target = min(max_util_invr, cap);
 		}
 	}
