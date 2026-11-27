@@ -61,6 +61,7 @@ pub struct ComputeDomainId {
     pub llc_rdx: usize,
     pub llc_kernel_id: usize,
     pub is_big: bool,
+    pub cap_tier: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -298,6 +299,7 @@ impl CpuOrderCtx {
         let mut cpdom_id = 0;
         let mut cpdom_map: BTreeMap<ComputeDomainId, ComputeDomain> = BTreeMap::new();
         let mut cpdom_types: BTreeMap<usize, bool> = BTreeMap::new();
+        let cap_tiers = Self::capacity_tiers(cpu_ids);
         for cpu_id in cpu_ids.iter() {
             let key = ComputeDomainId {
                 numa_adx: cpu_id.numa_adx,
@@ -305,6 +307,7 @@ impl CpuOrderCtx {
                 llc_rdx: cpu_id.llc_rdx,
                 llc_kernel_id: cpu_id.llc_kernel_id,
                 is_big: cpu_id.big_core,
+                cap_tier: cap_tiers[&cpu_id.cpu_cap],
             };
             let value = cpdom_map.entry(key.clone()).or_insert_with(|| {
                 let val = ComputeDomain {
@@ -436,13 +439,35 @@ impl CpuOrderCtx {
         }
     }
 
+    /// Map each CPU capacity to the representative capacity of its tier.
+    ///
+    /// Capacities are walked from the highest down, and a new tier starts
+    /// when a capacity is more than 15% below the top of the current tier.
+    /// The top capacity of a tier represents it. This separates the clusters
+    /// of a heterogeneous SoC, while keeping CPUs whose capacities differ
+    /// only by binning or preferred-core ranking (e.g., CPPC highest_perf or
+    /// per-core boost frequency) in a single tier.
+    fn capacity_tiers(cpu_ids: &[CpuId]) -> BTreeMap<usize, usize> {
+        let caps: BTreeSet<usize> = cpu_ids.iter().map(|cpu_id| cpu_id.cpu_cap).collect();
+        let mut tiers = BTreeMap::new();
+        let mut tier_top = 0;
+        for &cap in caps.iter().rev() {
+            if tier_top == 0 || cap * 100 < tier_top * 85 {
+                tier_top = cap;
+            }
+            tiers.insert(cap, tier_top);
+        }
+        tiers
+    }
+
     /// Calculate distance from two compute domains
     fn dist(from: &ComputeDomainId, to: &ComputeDomainId) -> usize {
         let mut d = 0;
-        // core type > numa node > llc
+        // core type > capacity tier > numa node > llc
         if from.is_big != to.is_big {
-            d += 100;
+            d += 1000;
         }
+        d += from.cap_tier.abs_diff(to.cap_tier);
         if from.numa_adx != to.numa_adx {
             d += 10;
         } else {
@@ -791,7 +816,10 @@ impl<'a> EnergyModelOptimizer<'a> {
     ///             pd:id: 2 -- cpu_vid: 1
     ///             pd:id: 3 -- cpu_vid: 0
     fn gen_perf_pds_table(&'a self) {
-        let utils = vec![0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0];
+        // Start at 1.5% util so 3-cluster mobile SoCs anchor the idle/low-load
+        // PCO tier on the most efficient LITTLE domain instead of wider MID
+        // clusters that win tie-breakers at 5% util. Keep <= LAVD_PCO_STATE_MAX.
+        let utils = vec![0.015, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.65, 0.8, 0.9, 1.0];
 
         // Find the best performance domains for each system utilization target.
         for &util in utils.iter() {
@@ -1439,6 +1467,38 @@ mod tests {
                 cpu_sibling: pd_adx,
             })
             .collect()
+    }
+
+    /// Build CPUs with the given capacities, one CPU per capacity.
+    fn cpus_with_caps(caps: &[usize]) -> Vec<CpuId> {
+        caps.iter()
+            .enumerate()
+            .map(|(adx, &cpu_cap)| CpuId {
+                cpu_cap,
+                ..cpu_pref_order(&[adx]).remove(0)
+            })
+            .collect()
+    }
+
+    /// Clusters of a heterogeneous SoC get separate capacity tiers, while
+    /// per-core capacity jitter within a cluster stays in one tier.
+    #[test]
+    fn test_capacity_tiers() {
+        // LITTLE, mid and big clusters each form a tier of their own.
+        let tiers = CpuOrderCtx::capacity_tiers(&cpus_with_caps(&[627, 627, 800, 800, 1024]));
+        assert_eq!(tiers[&627], 627);
+        assert_eq!(tiers[&800], 800);
+        assert_eq!(tiers[&1024], 1024);
+
+        // Preferred-core ranking within 15% collapses into the top capacity.
+        let tiers = CpuOrderCtx::capacity_tiers(&cpus_with_caps(&[1024, 1010, 990, 950, 880]));
+        assert!(tiers.values().all(|&tier| tier == 1024));
+
+        // A capacity more than 15% below the tier top starts a new tier.
+        let tiers = CpuOrderCtx::capacity_tiers(&cpus_with_caps(&[1024, 860, 600]));
+        assert_eq!(tiers[&1024], 1024);
+        assert_eq!(tiers[&860], 860);
+        assert_eq!(tiers[&600], 600);
     }
 
     /// The CPUs of an equivalence performance domain are taken from its most
